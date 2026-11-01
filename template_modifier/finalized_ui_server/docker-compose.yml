@@ -81,9 +81,11 @@ services:
     build:
       context: ./ui
     container_name: finalized_ui
-    # ports:
-    #   - "5173:5173"
+    ports:
+      - "5173:5173"
     restart: always
+    environment:
+      - VITE_BACKEND_TARGET=http://server:8000
     depends_on:
       - server
 

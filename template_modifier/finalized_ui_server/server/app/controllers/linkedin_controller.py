@@ -29,7 +29,9 @@ async def search_jobs_endpoint(payload: LinkedInSearchRequest):
         jobs = await linkedin_service.search_jobs(
             keywords=payload.keywords,
             locations=payload.locations,
+            target_companies=payload.target_companies or [],
             experience_level=payload.experience_level or "",
+            individual_search=payload.individual_search or False,
             posted_within=payload.posted_within,
             offset=payload.offset,
             limit=payload.limit

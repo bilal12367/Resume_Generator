@@ -96,4 +96,5 @@ export const STORAGE_KEYS = {
   ACTIVE_PROMPT_ID: '@jobagent_active_prompt_id',
   THEME_MODE: '@jobagent_theme_mode',
   SELECTED_JOBS: '@jobagent_selected_jobs',
+  INDIVIDUAL_SEARCH: '@jobagent_individual_search',
 };

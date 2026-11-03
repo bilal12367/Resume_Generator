@@ -32,6 +32,17 @@ export interface SearchJobItem {
   job_source?: JobSource | string;
 }
 
+export interface CompanyGroupJobs {
+  company: string;
+  jobs: SearchJobItem[];
+}
+
+export interface SearchJobsResult {
+  isGrouped: boolean;
+  jobs: SearchJobItem[];
+  companyGroups?: CompanyGroupJobs[];
+}
+
 export interface SavedJob {
   job_id: string;
   title: string;

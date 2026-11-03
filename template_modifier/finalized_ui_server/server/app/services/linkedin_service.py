@@ -7,7 +7,7 @@ from datetime import datetime
 from bs4 import BeautifulSoup
 from typing import List, Dict, Any, Optional, Union
 from playwright.async_api import async_playwright
-
+from multiprocessing import Pool
 logger = logging.getLogger("LinkedInService")
 
 class LinkedInService:
@@ -143,11 +143,13 @@ class LinkedInService:
         self,
         keywords: Union[List[str], str],
         locations: Union[List[str], str],
+        individual_search: bool = False,
+        target_companies: Optional[List[str]] = None,
         experience_level: str = "",
         posted_within: Union[int, str, None] = None,
         offset: int = 0,
         limit: int = 10
-    ) -> List[Dict[str, Any]]:
+    ) -> List[Any]:
         kw_str = " ".join(keywords) if isinstance(keywords, list) else str(keywords)
         loc_str = locations[0] if isinstance(locations, list) and len(locations) > 0 else (locations if isinstance(locations, str) else "")
 
@@ -164,25 +166,67 @@ class LinkedInService:
             params["f_E"] = exp_val
 
         params["start"] = str(offset)
+        
+        target_companies = [c for c in (target_companies or []) if c and c.strip()]
 
-        if offset >= 25:
-            url = f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?{urllib.parse.urlencode(params)}"
+        if individual_search:
+            if not target_companies:
+                return []
+
+            urls = []
+            for comp in target_companies:
+                params_comp = dict(params)
+                params_comp['keywords'] = f"{kw_str} {comp}".strip()
+                if offset >= 25:
+                    url = f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?{urllib.parse.urlencode(params_comp)}"
+                else:
+                    url = f"https://www.linkedin.com/jobs/search/?{urllib.parse.urlencode(params_comp)}"
+                urls.append({'company': comp, 'url': url})
+        
+            with Pool(processes=max(1, len(target_companies))) as pool:
+                res = pool.map(self.scrape_job_wrap, urls)
+            return res
         else:
-            url = f"https://www.linkedin.com/jobs/search/?{urllib.parse.urlencode(params)}"
+            comp_str = " ".join(target_companies)
+            params['keywords'] = f"{kw_str} {comp_str}".strip() if comp_str else kw_str
+            if offset >= 25:
+                url = f"https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?{urllib.parse.urlencode(params)}"
+            else:
+                url = f"https://www.linkedin.com/jobs/search/?{urllib.parse.urlencode(params)}"
+            driver = await self.get_driver()
+            await driver.goto(url)
+            await driver.wait_for_load_state("domcontentloaded")
 
-        driver = await self.get_driver()
-        await driver.goto(url)
-        await driver.wait_for_load_state("domcontentloaded")
+            html_content = await driver.content()
+            all_jobs = self.parse_job_cards(html_content)
 
-        html_content = await driver.content()
-        all_jobs = self.parse_job_cards(html_content)
+            if offset < 25:
+                sliced_jobs = all_jobs[offset : offset + limit]
+            else:
+                sliced_jobs = all_jobs[:limit]
 
-        if offset < 25:
-            sliced_jobs = all_jobs[offset : offset + limit]
-        else:
-            sliced_jobs = all_jobs[:limit]
-
-        return sliced_jobs
+            return sliced_jobs
+        
+        # with open('test_processed_json.json', 'w') as f:
+        #     json.dump(res, f, indent=5)
+    def scrape_job_wrap(self, url):
+        return asyncio.run(self.scrape_job(url))
+    async def scrape_job(self, url):
+        try:
+            driver = await self.get_driver();
+            await driver.goto(url['url'])
+            await driver.wait_for_load_state("domcontentloaded")
+            html_content = await driver.content()
+            all_jobs = self.parse_job_cards(html_content)
+            filtered_list = [job for job in all_jobs if url['company'].lower() in job['company_name'].lower()]
+            # filtered_list = all_jobs
+            sorted_list = sorted(filtered_list, key=lambda x: x.get('posted_date', ''), reverse=True)
+            return {'company': url['company'],'jobs': sorted_list}
+        except Exception as e:
+            print(e)
+            return {'company': url['company'], 'jobs': []}
+        finally:
+            await self.close()
 
     def extract_minimal_desc_and_skills(self, full_description: str) -> tuple[str, List[str]]:
         if not full_description:

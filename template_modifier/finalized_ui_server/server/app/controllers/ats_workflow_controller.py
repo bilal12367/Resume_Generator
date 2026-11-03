@@ -949,22 +949,185 @@ async def list_workflow_batches(db: Session = Depends(get_db)):
         for b_id, b_title, total, last_up in results:
             sessions = db.query(ATSWorkflowSession).filter(ATSWorkflowSession.batch_id == b_id).all()
             completed_count = sum(1 for s in sessions if s.status in ["ATS_COMPLETED", "PDF_GENERATING", "PDF_COMPLETED"])
+            failed_count = sum(1 for s in sessions if s.status == "FAILED")
             batch_tokens = sum(s.total_tokens or 0 for s in sessions)
             batch_time = sum(s.processing_time_seconds or 0.0 for s in sessions)
+
+            if completed_count + failed_count == total:
+                batch_status = "COMPLETED_WITH_ERRORS" if failed_count > 0 else "COMPLETED"
+            else:
+                batch_status = "IN_PROGRESS"
+
             batches.append({
                 "batch_id": b_id,
                 "batch_title": b_title or f"Batch {b_id[-6:]}",
                 "total_jobs": total,
                 "completed_jobs": completed_count,
+                "failed_jobs": failed_count,
                 "total_tokens": batch_tokens,
                 "processing_time_seconds": round(batch_time, 2),
-                "status": "COMPLETED" if completed_count == total else "IN_PROGRESS",
+                "status": batch_status,
                 "last_updated": str(last_up) if last_up else None
             })
         return {"count": len(batches), "batches": batches}
     except Exception as e:
         logger.error(f"Error fetching batches: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to list batches: {str(e)}")
+
+
+class RetryBatchRequest(BaseModel):
+    max_concurrency: Optional[int] = 3
+
+
+@router.post("/batches/{batch_id}/retry-failed", summary="Retry All Failed Sessions in a Batch")
+async def retry_failed_batch_sessions(batch_id: str, payload: RetryBatchRequest = RetryBatchRequest(), db: Session = Depends(get_db)):
+    """
+    Finds all FAILED sessions in the given batch, resets them to QUEUED,
+    and re-runs the batch processing pipeline on only those failed sessions.
+    """
+    try:
+        failed_sessions = db.query(ATSWorkflowSession).filter(
+            ATSWorkflowSession.batch_id == batch_id,
+            ATSWorkflowSession.status == "FAILED"
+        ).all()
+
+        if not failed_sessions:
+            raise HTTPException(status_code=400, detail="No failed sessions found in this batch to retry.")
+
+        # Collect profile_id from the first failed session (they all share the same batch profile)
+        profile_id = failed_sessions[0].profile_id
+
+        # Build items list matching the format expected by _process_batch_workflow_background
+        retry_items = []
+        for sess in failed_sessions:
+            # Reset session state
+            sess.status = "QUEUED"
+            sess.error_message = None
+            sess.total_tokens = 0
+            sess.processing_time_seconds = 0.0
+
+            # Resolve job source/url from cache
+            agent_db = AgentDatabase()
+            job_info = agent_db.get_cached_job_description(sess.job_id) if sess.job_id and sess.job_id != "MANUAL" else None
+
+            retry_items.append({
+                "session_id": sess.session_id,
+                "job_id": sess.job_id,
+                "title": sess.title,
+                "company_name": sess.title.split(" - ")[-1] if " - " in sess.title else "Company",
+                "job_source": (job_info.get("job_source") or "linkedin") if job_info else "linkedin",
+                "job_url": (job_info.get("job_url") or "") if job_info else ""
+            })
+
+        db.commit()
+
+        # Publish immediate status reset events to Centrifugo
+        try:
+            from app.services.centrifugo_service import CentrifugoService
+            cf_svc = CentrifugoService()
+            for item in retry_items:
+                cf_svc.publish(f"batch:{batch_id}", {
+                    "event": "status_update",
+                    "batch_id": batch_id,
+                    "session_id": item["session_id"],
+                    "job_id": item["job_id"],
+                    "status": "QUEUED"
+                })
+            cf_svc.publish("batch:updates", {"event": "batch_update", "batch_id": batch_id})
+        except Exception:
+            pass
+
+        # Launch the background retry processing
+        import asyncio
+        asyncio.create_task(_process_batch_workflow_background(
+            batch_id, profile_id, retry_items, payload.max_concurrency or 3
+        ))
+
+        return {
+            "status": "retrying",
+            "batch_id": batch_id,
+            "retry_count": len(retry_items),
+            "sessions": [{"session_id": i["session_id"], "job_id": i["job_id"], "title": i["title"]} for i in retry_items]
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error retrying failed batch sessions for batch '{batch_id}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to retry batch: {str(e)}")
+
+
+@router.post("/sessions/{session_id}/retry", summary="Retry a Single Failed Session")
+async def retry_failed_session(session_id: str, db: Session = Depends(get_db)):
+    """
+    Retries a single FAILED session by resetting its state to QUEUED
+    and re-running the ATS processing pipeline for it.
+    """
+    try:
+        sess = db.query(ATSWorkflowSession).filter(ATSWorkflowSession.session_id == session_id).first()
+        if not sess:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        if sess.status != "FAILED":
+            raise HTTPException(status_code=400, detail=f"Session '{session_id}' is not in FAILED state (current: {sess.status}).")
+
+        profile_id = sess.profile_id
+        batch_id = sess.batch_id
+
+        # Reset session state
+        sess.status = "QUEUED"
+        sess.error_message = None
+        sess.total_tokens = 0
+        sess.processing_time_seconds = 0.0
+        db.commit()
+
+        # Resolve job source/url from cache
+        agent_db = AgentDatabase()
+        job_info = agent_db.get_cached_job_description(sess.job_id) if sess.job_id and sess.job_id != "MANUAL" else None
+
+        retry_item = {
+            "session_id": sess.session_id,
+            "job_id": sess.job_id,
+            "title": sess.title,
+            "company_name": sess.title.split(" - ")[-1] if " - " in sess.title else "Company",
+            "job_source": (job_info.get("job_source") or "linkedin") if job_info else "linkedin",
+            "job_url": (job_info.get("job_url") or "") if job_info else ""
+        }
+
+        # Publish immediate status reset to Centrifugo
+        try:
+            from app.services.centrifugo_service import CentrifugoService
+            cf_svc = CentrifugoService()
+            if batch_id:
+                cf_svc.publish(f"batch:{batch_id}", {
+                    "event": "status_update",
+                    "batch_id": batch_id,
+                    "session_id": session_id,
+                    "job_id": sess.job_id,
+                    "status": "QUEUED"
+                })
+                cf_svc.publish("batch:updates", {"event": "batch_update", "batch_id": batch_id})
+        except Exception:
+            pass
+
+        # Launch background processing for just this one session
+        import asyncio
+        effective_batch_id = batch_id or f"retry_{session_id}"
+        asyncio.create_task(_process_batch_workflow_background(
+            effective_batch_id, profile_id, [retry_item], 1
+        ))
+
+        return {
+            "status": "retrying",
+            "session_id": session_id,
+            "job_id": sess.job_id,
+            "batch_id": batch_id
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error retrying failed session '{session_id}': {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to retry session: {str(e)}")
 
 
 # --- Selected Jobs Persistence API ---

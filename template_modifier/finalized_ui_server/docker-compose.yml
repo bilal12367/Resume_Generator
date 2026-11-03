@@ -14,7 +14,7 @@ services:
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "admin", "-padmin"]
+      test: [ "CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "admin", "-padmin" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -34,27 +34,27 @@ services:
         hard: 65536
     command: centrifugo -c config.json
 
-  tailscale:
-    image: tailscale/tailscale:latest
-    container_name: tailscale-funnel
-    network_mode: "service:nginx"
-    environment:
-      - TS_AUTHKEY=${TS_AUTHKEY}
-      - TS_HOSTNAME=bilal1-job-scraper
-      - TS_STATE_DIR=/var/lib/tailscale
-      # 1. Point this to the port your application listens on internally
-      - TS_SERVE_PORT=80
-      # 2. Enabling TS_FUNNEL opens TS_SERVE_PORT publicly via Tailscale Funnel
-      - TS_FUNNEL=1
-    volumes:
-      - ./tailscale-state:/var/lib/tailscale
-      - /dev/net/tun:/dev/net/tun
-    cap_add:
-      - NET_ADMIN
-      - NET_RAW
-    restart: unless-stopped
-    depends_on:
-      - nginx
+  # tailscale:
+  #   image: tailscale/tailscale:latest
+  #   container_name: tailscale-funnel
+  #   network_mode: "service:nginx"
+  #   environment:
+  #     - TS_AUTHKEY=${TS_AUTHKEY}
+  #     - TS_HOSTNAME=bilal1-job-scraper
+  #     - TS_STATE_DIR=/var/lib/tailscale
+  #     # 1. Point this to the port your application listens on internally
+  #     - TS_SERVE_PORT=80
+  #     # 2. Enabling TS_FUNNEL opens TS_SERVE_PORT publicly via Tailscale Funnel
+  #     - TS_FUNNEL=1
+  #   volumes:
+  #     - ./tailscale-state:/var/lib/tailscale
+  #     - /dev/net/tun:/dev/net/tun
+  #   cap_add:
+  #     - NET_ADMIN
+  #     - NET_RAW
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - nginx
 
   server:
     build:
@@ -82,7 +82,11 @@ services:
       context: ./ui
     container_name: finalized_ui
     ports:
+<<<<<<< Updated upstream
       - "5173:5173"
+=======
+      - "3000:3000"
+>>>>>>> Stashed changes
     restart: always
     environment:
       - VITE_BACKEND_TARGET=http://server:8000

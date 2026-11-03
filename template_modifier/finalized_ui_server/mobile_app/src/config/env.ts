@@ -5,10 +5,13 @@
  */
 
 declare const process: any;
-
+const static_base = 'https://bilal1-job-scraper-2-1';
 const getEnvBaseUrl = (): string | null => {
   try {
+    console.log("Start")
     if (typeof process !== 'undefined' && process.env) {
+      console.log("Start1")
+      console.log(process.env)
       if (process.env.API_BASE_URL && typeof process.env.API_BASE_URL === 'string') {
         const val = process.env.API_BASE_URL.trim();
         if (val.length > 0) return val;
@@ -24,13 +27,15 @@ const getEnvBaseUrl = (): string | null => {
     }
   } catch (e) {
     // ignore
+    // throw e
+    return static_base
   }
-  return null;
+  return static_base
 };
 
 export const ENV_CONFIG = {
-  TAILSCALE_HOSTNAME: 'bilal1-job-scraper-2',
-  TAILSCALE_FUNNEL_URL: 'https://bilal1-job-scraper-2.taile80bab.ts.net',
-  DETECTED_API_BASE_URL: getEnvBaseUrl(),
-  DEFAULT_FALLBACK_URL: 'https://bilal1-job-scraper-2.taile80bab.ts.net',
+  TAILSCALE_HOSTNAME: getEnvBaseUrl() + '.taile80bab.ts.net',
+  TAILSCALE_FUNNEL_URL: getEnvBaseUrl() + '.taile80bab.ts.net',
+  DETECTED_API_BASE_URL: getEnvBaseUrl() + '.taile80bab.ts.net',
+  DEFAULT_FALLBACK_URL: getEnvBaseUrl() + '.taile80bab.ts.net',
 };

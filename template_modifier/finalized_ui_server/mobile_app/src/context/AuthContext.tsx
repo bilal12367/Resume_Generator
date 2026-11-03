@@ -81,6 +81,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
         // Make the first call to Tailscale Funnel URL
         const health = await api.checkHealth(targetUrl);
+        console.log("First")
         const isOk =
           health.database === 'connected' ||
           health.status === 'online' ||
@@ -229,7 +230,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const trimmed = newUrl.trim();
     if (trimmed) {
       setApiBaseUrl(trimmed);
-      AppStorage.setItem(STORAGE_KEYS.API_BASE_URL, trimmed).catch(() => {});
+      AppStorage.setItem(STORAGE_KEYS.API_BASE_URL, trimmed).catch(() => { });
     }
   };
 

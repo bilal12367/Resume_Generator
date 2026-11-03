@@ -9,11 +9,12 @@ import {
   Modal,
   ScrollView,
   ActivityIndicator,
+  Switch,
 } from 'react-native';
 import { useAuth } from '../context/AuthContext';
 import { useJobs } from '../context/JobsContext';
 import { api } from '../services/api';
-import { SearchJobItem, JobSource } from '../types';
+import { SearchJobItem, JobSource, CompanyGroupJobs } from '../types';
 import { JobCard } from '../components/JobCard';
 import { JobDetailsModal } from '../components/JobDetailsModal';
 import { STATIC_TARGET_COMPANIES } from '../constants/companies';
@@ -88,6 +89,20 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState<boolean>(false);
 
+  // Individual Search State
+  const [individualSearch, setIndividualSearch] = useState<boolean>(false);
+  const [isGroupedResult, setIsGroupedResult] = useState<boolean>(false);
+  const [companyGroups, setCompanyGroups] = useState<CompanyGroupJobs[]>([]);
+  const [viewMode, setViewMode] = useState<'grouped' | 'flat'>('grouped');
+  const [collapsedCompanies, setCollapsedCompanies] = useState<Record<string, boolean>>({});
+
+  const toggleCompanyCollapse = (comp: string) => {
+    setCollapsedCompanies((prev) => ({
+      ...prev,
+      [comp]: !prev[comp],
+    }));
+  };
+
   // In-Memory Filter & Sort
   const [filterQuery, setFilterQuery] = useState<string>('');
   const [sortBy, setSortBy] = useState<'newest' | 'title' | 'company'>('newest');
@@ -104,7 +119,8 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
   const executeSearch = async (
     overrideKw?: string,
     overrideCities?: string[],
-    overrideCompanies?: string[]
+    overrideCompanies?: string[],
+    overrideIndSearch?: boolean
   ) => {
     setLoading(true);
     setErrorMsg(null);
@@ -114,6 +130,7 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
     const activeKw = overrideKw !== undefined ? overrideKw : keywords;
     const activeCities = overrideCities !== undefined ? overrideCities : selectedCities;
     const activeCompanies = overrideCompanies !== undefined ? overrideCompanies : selectedCompanies;
+    const activeIndSearch = overrideIndSearch !== undefined ? overrideIndSearch : individualSearch;
 
     // Save keyword to search history cache (deduplicated at top) & persist
     const trimmedKw = activeKw.trim();
@@ -129,29 +146,43 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
       AppStorage.setItem(STORAGE_KEYS.LAST_KEYWORD, trimmedKw).catch(() => {});
     }
 
-    // Persist active city and company selections
+    // Persist active city, company and individual search selections
     AppStorage.setItem(STORAGE_KEYS.SELECTED_CITIES, JSON.stringify(activeCities)).catch(() => {});
     AppStorage.setItem(STORAGE_KEYS.SELECTED_COMPANIES, JSON.stringify(activeCompanies)).catch(() => {});
+    AppStorage.setItem(STORAGE_KEYS.INDIVIDUAL_SEARCH, String(activeIndSearch)).catch(() => {});
 
     let finalKeywords = trimmedKw || 'Software Engineer';
-    if (activeCompanies.length > 0) {
+    if (!activeIndSearch && activeCompanies.length > 0) {
       finalKeywords = `${finalKeywords} ${activeCompanies.join(', ')}`;
     }
 
     const locationQuery = activeCities.length > 0 ? activeCities.join(', ') : 'Hyderabad';
 
     try {
-      const results = await api.searchJobs(apiBaseUrl, platform, {
+      const response = await api.searchJobs(apiBaseUrl, platform, {
         keywords: finalKeywords,
         location: locationQuery,
         experienceLevel: experienceLevel || undefined,
         postedWithin: postedWithin || undefined,
         limit: limit,
+        targetCompanies: activeCompanies,
+        individualSearch: platform === 'linkedin' ? activeIndSearch : false,
       });
-      setSearchResults(results);
+
+      if (response.isGrouped && response.companyGroups) {
+        setIsGroupedResult(true);
+        setCompanyGroups(response.companyGroups);
+        setSearchResults(response.jobs);
+      } else {
+        setIsGroupedResult(false);
+        setCompanyGroups([]);
+        setSearchResults(response.jobs);
+      }
     } catch (err: any) {
       setErrorMsg(err.message || 'Failed to search jobs');
       setSearchResults([]);
+      setCompanyGroups([]);
+      setIsGroupedResult(false);
     } finally {
       setLoading(false);
     }
@@ -161,11 +192,12 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
   useEffect(() => {
     const restoreSavedPreferences = async () => {
       try {
-        const [savedKw, savedHistory, savedCitiesJson, savedCompaniesJson] = await Promise.all([
+        const [savedKw, savedHistory, savedCitiesJson, savedCompaniesJson, savedIndSearch] = await Promise.all([
           AppStorage.getItem(STORAGE_KEYS.LAST_KEYWORD),
           AppStorage.getItem(STORAGE_KEYS.SEARCH_HISTORY),
           AppStorage.getItem(STORAGE_KEYS.SELECTED_CITIES),
           AppStorage.getItem(STORAGE_KEYS.SELECTED_COMPANIES),
+          AppStorage.getItem(STORAGE_KEYS.INDIVIDUAL_SEARCH),
         ]);
 
         let kwToUse = 'Software Engineer';
@@ -217,9 +249,15 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
           } catch (e) {}
         }
 
-        executeSearch(kwToUse, citiesToUse, companiesToUse);
+        let indSearchToUse = false;
+        if (savedIndSearch !== null) {
+          indSearchToUse = savedIndSearch === 'true';
+          setIndividualSearch(indSearchToUse);
+        }
+
+        executeSearch(kwToUse, citiesToUse, companiesToUse, indSearchToUse);
       } catch (err) {
-        executeSearch(keywords, ['Hyderabad'], []);
+        executeSearch(keywords, ['Hyderabad'], [], false);
       }
     };
 
@@ -334,6 +372,33 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
       return (b.posted_date || '').localeCompare(a.posted_date || '');
     });
 
+  // Filter & sort grouped results by company in memory
+  const filteredCompanyGroups = companyGroups.map((g) => {
+    const q = filterQuery.trim().toLowerCase();
+    const matchedJobs = g.jobs
+      .filter((j) => {
+        if (!q) return true;
+        return (
+          j.title.toLowerCase().includes(q) ||
+          j.company_name.toLowerCase().includes(q) ||
+          j.location.toLowerCase().includes(q) ||
+          String(j.job_id).toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (sortBy === 'title') return a.title.localeCompare(b.title);
+        if (sortBy === 'company') return a.company_name.localeCompare(b.company_name);
+        return (b.posted_date || '').localeCompare(a.posted_date || '');
+      });
+    return {
+      company: g.company,
+      jobs: matchedJobs,
+      totalCount: g.jobs.length,
+    };
+  });
+
+  const totalGroupedJobsCount = filteredCompanyGroups.reduce((acc, g) => acc + g.jobs.length, 0);
+
   const filteredTargetCompanies = STATIC_TARGET_COMPANIES.filter((c) =>
     c.toLowerCase().includes(companySearch.toLowerCase())
   );
@@ -346,8 +411,12 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
     <View style={styles.container}>
       {/* Search Header Form & Job Results List */}
       <FlatList
-        data={filteredResults}
-        keyExtractor={(item) => `${item.job_source}-${item.job_id}`}
+        data={isGroupedResult && viewMode === 'grouped' ? (filteredCompanyGroups as any) : filteredResults}
+        keyExtractor={(item: any) =>
+          isGroupedResult && viewMode === 'grouped'
+            ? `company-${item.company}`
+            : `${item.job_source}-${item.job_id}`
+        }
         contentContainerStyle={styles.listContent}
         keyboardShouldPersistTaps="handled"
         ListHeaderComponent={
@@ -642,6 +711,45 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
                 )}
               </View>
 
+              {/* Individual Company Search Toggle (LinkedIn Only) */}
+              {platform === 'linkedin' && (
+                <View style={styles.inputRow}>
+                  <View style={styles.switchRowCard}>
+                    <View style={styles.switchTextCol}>
+                      <View style={styles.switchTitleRow}>
+                        <Text style={styles.switchIcon}>⚡</Text>
+                        <Text style={styles.switchTitle}>Individual Search</Text>
+                        <View style={styles.parallelBadge}>
+                          <Text style={styles.parallelBadgeText}>Parallel</Text>
+                        </View>
+                      </View>
+                      <Text style={styles.switchSubtitle}>
+                        Scrapes LinkedIn separately per selected target company
+                      </Text>
+                    </View>
+                    <Switch
+                      value={individualSearch}
+                      onValueChange={(val) => {
+                        setIndividualSearch(val);
+                        AppStorage.setItem(STORAGE_KEYS.INDIVIDUAL_SEARCH, String(val)).catch(() => {});
+                      }}
+                      trackColor={{ false: COLORS.border, true: COLORS.primary }}
+                      thumbColor={COLORS.white}
+                    />
+                  </View>
+                  {individualSearch && selectedCompanies.length === 0 && (
+                    <Text style={styles.switchWarningText}>
+                      ⚠️ Please select at least 1 target company above for individual search.
+                    </Text>
+                  )}
+                  {individualSearch && selectedCompanies.length > 0 && (
+                    <Text style={styles.switchHelperText}>
+                      ✓ Will search {selectedCompanies.length} selected {selectedCompanies.length === 1 ? 'company' : 'companies'} in parallel
+                    </Text>
+                  )}
+                </View>
+              )}
+
               {/* Job Limit Selector Dropdown (10 - 50 Jobs) */}
               <View style={styles.inputRow}>
                 <View style={styles.labelRow}>
@@ -718,10 +826,47 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
                   value={filterQuery}
                   onChangeText={setFilterQuery}
                 />
+
+                {/* View Mode Toggle when Grouped Results exist */}
+                {isGroupedResult && (
+                  <View style={styles.viewModeRow}>
+                    <Text style={styles.viewModeLabel}>Layout:</Text>
+                    <View style={styles.viewModeBtnGroup}>
+                      <TouchableOpacity
+                        style={[styles.viewModeBtn, viewMode === 'grouped' && styles.viewModeBtnActive]}
+                        onPress={() => setViewMode('grouped')}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={[styles.viewModeBtnText, viewMode === 'grouped' && styles.viewModeBtnTextActive]}>
+                          🏢 By Company ({filteredCompanyGroups.length})
+                        </Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.viewModeBtn, viewMode === 'flat' && styles.viewModeBtnActive]}
+                        onPress={() => setViewMode('flat')}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={[styles.viewModeBtnText, viewMode === 'flat' && styles.viewModeBtnTextActive]}>
+                          📑 All Jobs ({filteredResults.length})
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                )}
+
                 <View style={styles.sortRow}>
                   <Text style={styles.resultCountText}>
-                    Showing <Text style={styles.bold}>{filteredResults.length}</Text> of{' '}
-                    {searchResults.length} jobs
+                    {isGroupedResult && viewMode === 'grouped' ? (
+                      <>
+                        Showing <Text style={styles.bold}>{totalGroupedJobsCount}</Text> jobs across{' '}
+                        <Text style={styles.bold}>{filteredCompanyGroups.length}</Text> companies
+                      </>
+                    ) : (
+                      <>
+                        Showing <Text style={styles.bold}>{filteredResults.length}</Text> of{' '}
+                        {searchResults.length} jobs
+                      </>
+                    )}
                   </Text>
                   <TouchableOpacity
                     onPress={() =>
@@ -744,13 +889,85 @@ export const SearchJobsScreen: React.FC<SearchJobsScreenProps> = ({
             )}
           </View>
         }
-        renderItem={({ item }) => (
-          <JobCard
-            job={item}
-            onViewDetails={(j) => handleViewJobDetails(j as SearchJobItem)}
-            onStartWorkflow={(j) => handleStartWorkflow(String(j.job_id))}
-          />
-        )}
+        renderItem={({ item }: { item: any }) => {
+          if (isGroupedResult && viewMode === 'grouped') {
+            const group = item as { company: string; jobs: SearchJobItem[]; totalCount: number };
+            const isCollapsed = Boolean(collapsedCompanies[group.company]);
+            return (
+              <View style={styles.companySectionCard}>
+                <TouchableOpacity
+                  style={styles.companySectionHeader}
+                  onPress={() => toggleCompanyCollapse(group.company)}
+                  activeOpacity={0.7}
+                >
+                  <View style={styles.companySectionTitleRow}>
+                    <Text style={styles.companySectionIcon}>🏢</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.companySectionName} numberOfLines={1}>
+                        {group.company}
+                      </Text>
+                      <Text style={styles.companySectionSubCount}>
+                        {group.jobs.length} {group.jobs.length === 1 ? 'job' : 'jobs'} found
+                        {filterQuery && group.totalCount !== group.jobs.length
+                          ? ` (filtered from ${group.totalCount})`
+                          : ''}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.companySectionRight}>
+                    <View
+                      style={[
+                        styles.countBadge,
+                        group.jobs.length === 0 && styles.countBadgeZero,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.countBadgeText,
+                          group.jobs.length === 0 && styles.countBadgeTextZero,
+                        ]}
+                      >
+                        {group.jobs.length}
+                      </Text>
+                    </View>
+                    <Text style={styles.chevronIcon}>
+                      {isCollapsed ? '▾' : '▴'}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+
+                {!isCollapsed && (
+                  <View style={styles.companyJobsContainer}>
+                    {group.jobs.length === 0 ? (
+                      <View style={styles.companyEmptyBox}>
+                        <Text style={styles.companyEmptyText}>
+                          No active listings found for {group.company}.
+                        </Text>
+                      </View>
+                    ) : (
+                      group.jobs.map((job) => (
+                        <JobCard
+                          key={`${job.job_source}-${job.job_id}`}
+                          job={job}
+                          onViewDetails={(j) => handleViewJobDetails(j as SearchJobItem)}
+                          onStartWorkflow={(j) => handleStartWorkflow(String(j.job_id))}
+                        />
+                      ))
+                    )}
+                  </View>
+                )}
+              </View>
+            );
+          }
+
+          return (
+            <JobCard
+              job={item}
+              onViewDetails={(j) => handleViewJobDetails(j as SearchJobItem)}
+              onStartWorkflow={(j) => handleStartWorkflow(String(j.job_id))}
+            />
+          );
+        }}
         ListEmptyComponent={
           !loading ? (
             <View style={styles.emptyContainer}>
@@ -1566,5 +1783,186 @@ const styles = StyleSheet.create({
   },
   textErrorTitle: {
     color: '#DC2626',
+  },
+  // Individual Search Switch styles
+  switchRowCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: COLORS.bg,
+    padding: SPACING.md,
+    borderRadius: RADIUS.md,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  switchTextCol: {
+    flex: 1,
+    paddingRight: SPACING.sm,
+  },
+  switchTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  switchIcon: {
+    fontSize: 14,
+  },
+  switchTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.textMain,
+  },
+  parallelBadge: {
+    backgroundColor: COLORS.primaryLight,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+    borderColor: COLORS.primaryBorder,
+  },
+  parallelBadgeText: {
+    fontSize: 9,
+    fontWeight: '800',
+    color: COLORS.primary,
+  },
+  switchSubtitle: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginTop: 2,
+  },
+  switchWarningText: {
+    fontSize: 11,
+    color: '#D97706',
+    fontWeight: '600',
+    marginTop: 3,
+  },
+  switchHelperText: {
+    fontSize: 11,
+    color: COLORS.success,
+    fontWeight: '600',
+    marginTop: 3,
+  },
+
+  // View Mode Row Styles
+  viewModeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingTop: SPACING.xs,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.borderLight,
+    marginTop: 2,
+  },
+  viewModeLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: COLORS.textMuted,
+  },
+  viewModeBtnGroup: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  viewModeBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: RADIUS.pill,
+    backgroundColor: COLORS.bg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  viewModeBtnActive: {
+    backgroundColor: COLORS.primary,
+    borderColor: COLORS.primary,
+  },
+  viewModeBtnText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.textMuted,
+  },
+  viewModeBtnTextActive: {
+    color: COLORS.white,
+    fontWeight: '700',
+  },
+
+  // Company Section Card Styles
+  companySectionCard: {
+    backgroundColor: COLORS.white,
+    borderRadius: RADIUS.lg,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: SPACING.md,
+    overflow: 'hidden',
+    ...SHADOWS.sm,
+  },
+  companySectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: SPACING.md,
+    backgroundColor: COLORS.surface,
+  },
+  companySectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  companySectionIcon: {
+    fontSize: 20,
+  },
+  companySectionName: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: COLORS.textMain,
+  },
+  companySectionSubCount: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginTop: 1,
+  },
+  companySectionRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  countBadge: {
+    backgroundColor: COLORS.primaryLight,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: RADIUS.pill,
+    borderWidth: 1,
+    borderColor: COLORS.primaryBorder,
+  },
+  countBadgeZero: {
+    backgroundColor: COLORS.bg,
+    borderColor: COLORS.border,
+  },
+  countBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: COLORS.primary,
+  },
+  countBadgeTextZero: {
+    color: COLORS.textMuted,
+  },
+  chevronIcon: {
+    fontSize: 14,
+    color: COLORS.textMuted,
+    fontWeight: '700',
+  },
+  companyJobsContainer: {
+    padding: SPACING.sm,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.borderLight,
+    gap: SPACING.sm,
+  },
+  companyEmptyBox: {
+    padding: SPACING.md,
+    alignItems: 'center',
+  },
+  companyEmptyText: {
+    fontSize: 12,
+    color: COLORS.textMuted,
+    fontStyle: 'italic',
   },
 });

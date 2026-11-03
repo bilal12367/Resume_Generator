@@ -77,8 +77,8 @@ if is_dev_env:
     @asynccontextmanager
     async def tailscale_lifespan(app: FastAPI):
         # Extract Tailscale auth key and hostname
-        ts_authkey = os.getenv("TS_AUTHKEY", "tskey-auth-kzCxGzhg3521CNTRL-Mzf8bpXJDcJ4FgUdmyAjcJJcdTQvh3B1")
-        ts_hostname = os.getenv("TS_HOSTNAME", "bilal2-job-scraper")
+        ts_authkey = os.getenv("TS_AUTHKEY", "tskey-auth-kPN8DXjyvm11CNTRL-vWdHY7cngHf3uopC73fVJfMYyF4BC5vYj")
+        ts_hostname = os.getenv("TS_HOSTNAME", "bilal1-job-scraper-2")
         port = os.getenv("PORT", "8000")
         user = os.getenv("USER", "bilal")
 
@@ -132,7 +132,7 @@ app = FastAPI(
     title="Finalized Auth API",
     description="Enterprise Layered FastAPI Server (Controllers, Services, Repositories, Models) connected to MySQL",
     version="2.0.0",
-    lifespan=app_lifespan
+    # lifespan=app_lifespan
 )
 
 app.add_middleware(

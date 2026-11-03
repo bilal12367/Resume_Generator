@@ -8,6 +8,8 @@ import {
   WorkflowSession,
   WorkflowBatch,
   JobSource,
+  SearchJobsResult,
+  CompanyGroupJobs,
 } from '../types';
 
 // Default base URL for Android Emulator -> Host machine
@@ -23,8 +25,10 @@ class ApiService {
   // --- Health Check ---
   async checkHealth(baseUrl: string): Promise<{ database: string; status: string }> {
     try {
-      const url = this.formatUrl(baseUrl, 'health');
+      const url = this.formatUrl(baseUrl + '/api', 'health');
+      console.log("URL1: " + url)
       const res = await fetch(url, { method: 'GET' });
+      console.log(res)
       if (res.ok) {
         return await res.json();
       }
@@ -34,6 +38,7 @@ class ApiService {
         status: errData.detail || `Server returned HTTP ${res.status}`,
       };
     } catch (err: any) {
+      console.log(err)
       return {
         database: 'disconnected',
         status: err.message || 'Cannot reach server. Check network / base URL.',
@@ -146,8 +151,10 @@ class ApiService {
       postedWithin?: string;
       limit?: number;
       pageNo?: number;
+      targetCompanies?: string[];
+      individualSearch?: boolean;
     }
-  ): Promise<SearchJobItem[]> {
+  ): Promise<SearchJobsResult> {
     if (platform === 'naukri') {
       const url = this.formatUrl(baseUrl, 'api/naukri/search');
       const payload = {
@@ -172,10 +179,14 @@ class ApiService {
 
       if (res.ok) {
         const data = await res.json();
-        return (data.jobs || []).map((j: any) => ({
+        const naukriJobs = (data.jobs || []).map((j: any) => ({
           ...j,
           job_source: 'naukri',
         }));
+        return {
+          isGrouped: false,
+          jobs: naukriJobs,
+        };
       }
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.detail || `Naukri search returned HTTP ${res.status}`);
@@ -186,6 +197,8 @@ class ApiService {
         locations: params.location || 'Remote',
         experience_level: params.experienceLevel || '',
         posted_within: params.postedWithin || null,
+        target_companies: params.targetCompanies || [],
+        individual_search: params.individualSearch || false,
         offset: 0,
         limit: params.limit || 15,
       };
@@ -203,10 +216,37 @@ class ApiService {
 
       if (res.ok) {
         const data = await res.json();
-        return (data.jobs || []).map((j: any) => ({
-          ...j,
-          job_source: 'linkedin',
-        }));
+        const rawJobs = data.jobs || [];
+        const isGrouped =
+          rawJobs.length > 0 &&
+          typeof rawJobs[0] === 'object' &&
+          'company' in rawJobs[0] &&
+          Array.isArray(rawJobs[0].jobs);
+
+        if (isGrouped) {
+          const companyGroups: CompanyGroupJobs[] = rawJobs.map((g: any) => ({
+            company: g.company,
+            jobs: (g.jobs || []).map((j: any) => ({
+              ...j,
+              job_source: 'linkedin',
+            })),
+          }));
+          const allFlat = companyGroups.flatMap((g) => g.jobs);
+          return {
+            isGrouped: true,
+            jobs: allFlat,
+            companyGroups,
+          };
+        } else {
+          const flatJobs = rawJobs.map((j: any) => ({
+            ...j,
+            job_source: 'linkedin',
+          }));
+          return {
+            isGrouped: false,
+            jobs: flatJobs,
+          };
+        }
       }
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.detail || `LinkedIn search returned HTTP ${res.status}`);

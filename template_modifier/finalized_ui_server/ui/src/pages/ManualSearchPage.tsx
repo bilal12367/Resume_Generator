@@ -22,6 +22,11 @@ interface SearchJobItem {
   job_source?: string;
 }
 
+export interface CompanyJobGroup {
+  company: string;
+  jobs: SearchJobItem[];
+}
+
 interface ManualSearchPageProps {
   API_BASE_URL: string;
   onViewJob: (jobId: string, jobSource?: string, jobUrl?: string) => void;
@@ -78,6 +83,20 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
   const [targetCompanySearchText, setTargetCompanySearchText] = useState<string>('');
   const targetCompanyDropdownRef = useRef<HTMLDivElement>(null);
 
+  // Individual Search State
+  const [individualSearch, setIndividualSearch] = useState<boolean>(false);
+  const [isGroupedResult, setIsGroupedResult] = useState<boolean>(false);
+  const [companyJobGroups, setCompanyJobGroups] = useState<CompanyJobGroup[]>([]);
+  const [viewMode, setViewMode] = useState<'grouped' | 'flat'>('grouped');
+  const [collapsedCompanies, setCollapsedCompanies] = useState<Record<string, boolean>>({});
+
+  const toggleCompanyCollapse = (comp: string) => {
+    setCollapsedCompanies((prev) => ({
+      ...prev,
+      [comp]: !prev[comp],
+    }));
+  };
+
   // Search Results State
   const [searchResults, setSearchResults] = useState<SearchJobItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
@@ -131,12 +150,12 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
 
     // Concatenate base keywords with selected target companies
     let finalKeywords = keywords.trim() || 'Software Engineer';
-    if (selectedTargetCompanies.length > 0) {
-      finalKeywords = `${finalKeywords} ${selectedTargetCompanies.join(', ')}`;
-    }
 
     try {
       if (platform === 'naukri') {
+        if (selectedTargetCompanies.length > 0) {
+          finalKeywords = `${finalKeywords} ${selectedTargetCompanies.join(', ')}`;
+        }
         const payload = {
           keywords: finalKeywords,
           location: location.trim() || 'Bangalore',
@@ -162,12 +181,16 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
           ...j,
           job_source: 'naukri',
         }));
+        setIsGroupedResult(false);
+        setCompanyJobGroups([]);
         setSearchResults(naukriJobs);
       } else {
         const payload = {
           keywords: finalKeywords,
           locations: location.trim() || 'Remote',
           experience_level: experienceLevel,
+          target_companies: selectedTargetCompanies,
+          individual_search: individualSearch,
           posted_within: postedWithin || null,
           offset: 0,
           limit: limit,
@@ -185,11 +208,34 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
         }
 
         const data = await res.json();
-        const linkedinJobs = (data.jobs || []).map((j: any) => ({
-          ...j,
-          job_source: 'linkedin',
-        }));
-        setSearchResults(linkedinJobs);
+        const rawJobs = data.jobs || [];
+        const isGrouped =
+          rawJobs.length > 0 &&
+          typeof rawJobs[0] === 'object' &&
+          'company' in rawJobs[0] &&
+          Array.isArray(rawJobs[0].jobs);
+
+        if (isGrouped) {
+          const groups: CompanyJobGroup[] = rawJobs.map((g: any) => ({
+            company: g.company,
+            jobs: (g.jobs || []).map((j: any) => ({
+              ...j,
+              job_source: 'linkedin',
+            })),
+          }));
+          setCompanyJobGroups(groups);
+          setIsGroupedResult(true);
+          const allFlat = groups.flatMap((g) => g.jobs);
+          setSearchResults(allFlat);
+        } else {
+          setIsGroupedResult(false);
+          setCompanyJobGroups([]);
+          const linkedinJobs = rawJobs.map((j: any) => ({
+            ...j,
+            job_source: 'linkedin',
+          }));
+          setSearchResults(linkedinJobs);
+        }
       }
     } catch (err: any) {
       console.error(`${platform === 'naukri' ? 'Naukri' : 'LinkedIn'} Manual Search error:`, err);
@@ -212,6 +258,11 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
     setPageNo(1);
     setLimit(10);
     setSelectedTargetCompanies([]);
+    setIndividualSearch(false);
+    setIsGroupedResult(false);
+    setCompanyJobGroups([]);
+    setViewMode('grouped');
+    setCollapsedCompanies({});
     setResultQuery('');
     setSelectedCompany('All');
   };
@@ -250,6 +301,150 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
       if (sortBy === 'company') return a.company_name.localeCompare(b.company_name);
       return (b.posted_date || b.posted_time || '').localeCompare(a.posted_date || a.posted_time || '');
     });
+
+  // Filter & sort grouped results by target company
+  const filteredGroups = companyJobGroups
+    .filter((g) => selectedCompany === 'All' || g.company.toLowerCase() === selectedCompany.toLowerCase())
+    .map((g) => {
+      const q = resultQuery.trim().toLowerCase();
+      const matched = g.jobs
+        .filter((j) => {
+          if (!q) return true;
+          return (
+            j.title.toLowerCase().includes(q) ||
+            j.company_name.toLowerCase().includes(q) ||
+            j.location.toLowerCase().includes(q) ||
+            String(j.job_id).toLowerCase().includes(q)
+          );
+        })
+        .sort((a, b) => {
+          if (sortBy === 'title') return a.title.localeCompare(b.title);
+          if (sortBy === 'company') return a.company_name.localeCompare(b.company_name);
+          return (b.posted_date || b.posted_time || '').localeCompare(a.posted_date || a.posted_time || '');
+        });
+      return {
+        company: g.company,
+        jobs: matched,
+        totalRaw: g.jobs.length,
+      };
+    });
+
+  const totalGroupedJobsCount = filteredGroups.reduce((acc, g) => acc + g.jobs.length, 0);
+
+  const renderJobCard = (job: SearchJobItem) => {
+    const isAdded = selectedJobs.some((j) => j.jobId === String(job.job_id));
+
+    return (
+      <div key={job.job_id} className="col-md-6 col-lg-4">
+        <div className="card-modern p-4 h-100 d-flex flex-column justify-content-between shadow-sm hover-shadow transition">
+          <div>
+            {/* Job ID, Platform & Posted Badge Header */}
+            <div className="d-flex align-items-center justify-content-between mb-2">
+              <div className="d-flex align-items-center gap-1">
+                {job.job_source === 'naukri' ? (
+                  <span className="badge bg-danger text-white font-monospace">
+                    <i className="bi bi-briefcase-fill me-1"></i> Naukri
+                  </span>
+                ) : (
+                  <span className="badge bg-primary text-white font-monospace">
+                    <i className="bi bi-linkedin me-1"></i> LinkedIn
+                  </span>
+                )}
+                <span className="badge badge-purple font-monospace">ID: {job.job_id}</span>
+              </div>
+              <span className="badge bg-light text-purple border border-purple-light fs-8">
+                <i className="bi bi-clock-history me-1"></i>
+                {formatPostedDate(job.posted_date || job.posted_time)}
+              </span>
+            </div>
+
+            {/* Job Title */}
+            <h6 className="fw-bold text-dark mb-1 text-truncate" title={job.title}>
+              {job.title}
+            </h6>
+
+            {/* Company Name */}
+            <p className="text-muted fs-7 mb-2 text-truncate">
+              <i className="bi bi-building me-1 text-purple"></i>
+              <strong>{job.company_name || 'Employer'}</strong>
+            </p>
+
+            {/* Location & Experience Badges */}
+            <div className="d-flex flex-wrap gap-2 mb-3">
+              <span className="badge bg-light text-dark border fs-8 text-truncate" style={{ maxWidth: '100%' }}>
+                <i className="bi bi-geo-alt-fill text-danger me-1"></i>
+                {job.location || 'Location Not Specified'}
+              </span>
+              {(job.experience || job.experience_level || experienceLevel) && (
+                <span className="badge badge-warning-subtle fs-8">
+                  <i className="bi bi-award-fill me-1"></i> {job.experience || job.experience_level || experienceLevel}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Actions Row (Read Description, Add to List, Process ATS) */}
+          <div className="pt-3 border-top d-flex flex-column gap-2">
+            <div className="d-flex gap-2">
+              {/* Read Description Button */}
+              <button
+                onClick={() => onViewJob(job.job_id, job.job_source || platform, job.job_url)}
+                className={`btn btn-sm ${job.job_source === 'naukri' ? 'btn-danger' : 'btn-purple'} flex-grow-1 font-semibold d-flex align-items-center justify-content-center gap-1`}
+              >
+                <i className="bi bi-eye-fill"></i>
+                <span>Read Description</span>
+              </button>
+
+              {/* Direct Link */}
+              {job.job_url && (
+                <a
+                  href={job.job_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-sm btn-outline-purple"
+                  title={`View on ${job.job_source === 'naukri' ? 'Naukri' : 'LinkedIn'}`}
+                >
+                  <i className="bi bi-box-arrow-up-right"></i>
+                </a>
+              )}
+            </div>
+
+            <div className="d-flex gap-2">
+              {/* Add to Selected Jobs List Toggle Button */}
+              <button
+                onClick={() =>
+                  onToggleAddToList({
+                    jobId: String(job.job_id),
+                    title: job.title,
+                    company: job.company_name,
+                    location: job.location,
+                  })
+                }
+                className={`btn btn-sm flex-grow-1 font-semibold d-flex align-items-center justify-content-center gap-1 ${
+                  isAdded ? 'btn-success text-white' : 'btn-outline-purple'
+                }`}
+              >
+                <i className={`bi ${isAdded ? 'bi-check-circle-fill' : 'bi-plus-circle'}`}></i>
+                <span>{isAdded ? 'In List' : 'Add to List'}</span>
+              </button>
+
+              {/* Process ATS Workflow Button */}
+              {onStartWorkflow && (
+                <button
+                  onClick={() => onStartWorkflow(String(job.job_id))}
+                  className="btn btn-sm btn-purple-subtle text-purple border border-purple-light font-semibold d-flex align-items-center justify-content-center gap-1"
+                  title="Process job through ATS Workflow"
+                >
+                  <i className="bi bi-gear-wide-connected"></i>
+                  <span>Process</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="d-flex flex-column gap-4 p-4">
@@ -377,9 +572,8 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
                       return (
                         <label
                           key={comp}
-                          className={`p-2 rounded cursor-pointer fs-7 d-flex align-items-center gap-2 m-0 ${
-                            isSelected ? 'bg-purple-subtle text-purple fw-bold' : 'hover-bg-light text-dark'
-                          }`}
+                          className={`p-2 rounded cursor-pointer fs-7 d-flex align-items-center gap-2 m-0 ${isSelected ? 'bg-purple-subtle text-purple fw-bold' : 'hover-bg-light text-dark'
+                            }`}
                           onClick={(e) => {
                             e.preventDefault();
                             toggleTargetCompany(comp);
@@ -389,7 +583,7 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
                             type="checkbox"
                             className="form-check-input mt-0 cursor-pointer"
                             checked={isSelected}
-                            onChange={() => {}}
+                            onChange={() => { }}
                           />
                           <span className="text-truncate">{comp}</span>
                         </label>
@@ -507,6 +701,47 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
                   <option value={4}>Page 4</option>
                   <option value={5}>Page 5</option>
                 </select>
+              </div>
+            )}
+
+            {/* Individual Search Checkbox Switch (LinkedIn Only) */}
+            {platform === 'linkedin' && (
+              <div className="col-12">
+                <div className="p-3 rounded-3 bg-light border d-flex align-items-center justify-content-between flex-wrap gap-2">
+                  <div className="form-check form-switch m-0 d-flex align-items-center gap-2">
+                    <input
+                      className="form-check-input cursor-pointer"
+                      type="checkbox"
+                      role="switch"
+                      id="individualSearchSwitch"
+                      checked={individualSearch}
+                      onChange={(e) => setIndividualSearch(e.target.checked)}
+                      style={{ width: '2.5rem', height: '1.25rem', cursor: 'pointer' }}
+                    />
+                    <label className="form-check-label fw-bold text-dark cursor-pointer fs-7 m-0 d-flex align-items-center gap-2" htmlFor="individualSearchSwitch">
+                      <i className="bi bi-diagram-3-fill text-purple"></i>
+                      Individual Search
+                      <span className="badge bg-purple-subtle text-purple border border-purple-light fs-8">
+                        Scrape each target company individually
+                      </span>
+                    </label>
+                  </div>
+                  {individualSearch && selectedTargetCompanies.length === 0 ? (
+                    <span className="text-warning fs-8 fw-semibold d-flex align-items-center gap-1">
+                      <i className="bi bi-exclamation-triangle-fill"></i>
+                      Select target companies above to perform individual search
+                    </span>
+                  ) : individualSearch ? (
+                    <span className="text-muted fs-8 d-flex align-items-center gap-1">
+                      <i className="bi bi-lightning-charge-fill text-warning"></i>
+                      Searching <strong>{selectedTargetCompanies.length}</strong> {selectedTargetCompanies.length === 1 ? 'company' : 'companies'} in parallel
+                    </span>
+                  ) : (
+                    <span className="text-muted fs-8">
+                      Enable to scrape LinkedIn separately per target company
+                    </span>
+                  )}
+                </div>
               </div>
             )}
 
@@ -650,9 +885,8 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
                         setSelectedCompany('All');
                         setShowCompanyDropdown(false);
                       }}
-                      className={`p-2 rounded cursor-pointer fs-7 d-flex justify-content-between align-items-center ${
-                        selectedCompany === 'All' ? 'bg-purple text-white fw-bold' : 'hover-bg-light text-dark'
-                      }`}
+                      className={`p-2 rounded cursor-pointer fs-7 d-flex justify-content-between align-items-center ${selectedCompany === 'All' ? 'bg-purple text-white fw-bold' : 'hover-bg-light text-dark'
+                        }`}
                     >
                       <span>All Companies</span>
                       <span className={`badge ${selectedCompany === 'All' ? 'bg-white text-purple' : 'bg-light text-muted'}`}>
@@ -670,9 +904,8 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
                             setSelectedCompany(comp);
                             setShowCompanyDropdown(false);
                           }}
-                          className={`p-2 rounded cursor-pointer fs-7 d-flex justify-content-between align-items-center ${
-                            isSelected ? 'bg-purple text-white fw-bold' : 'hover-bg-light text-dark'
-                          }`}
+                          className={`p-2 rounded cursor-pointer fs-7 d-flex justify-content-between align-items-center ${isSelected ? 'bg-purple text-white fw-bold' : 'hover-bg-light text-dark'
+                            }`}
                         >
                           <span className="text-truncate">{comp}</span>
                           <span className={`badge ${isSelected ? 'bg-white text-purple' : 'bg-light text-muted'}`}>
@@ -699,6 +932,49 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
                 <option value="company">Company (A-Z)</option>
               </select>
             </div>
+
+            {/* View Mode Switcher for Individual/Grouped Search */}
+            {isGroupedResult && (
+              <div className="col-12 pt-2 border-top d-flex align-items-center justify-content-between flex-wrap gap-2">
+                <div className="d-flex align-items-center gap-2">
+                  <span className="fs-8 fw-bold text-muted">Layout:</span>
+                  <div className="btn-group btn-group-sm" role="group">
+                    <button
+                      type="button"
+                      className={`btn ${viewMode === 'grouped' ? 'btn-purple' : 'btn-outline-purple'}`}
+                      onClick={() => setViewMode('grouped')}
+                    >
+                      <i className="bi bi-diagram-3-fill me-1"></i> Grouped by Company ({filteredGroups.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${viewMode === 'flat' ? 'btn-purple' : 'btn-outline-purple'}`}
+                      onClick={() => setViewMode('flat')}
+                    >
+                      <i className="bi bi-list-task me-1"></i> Flat Grid ({filteredResults.length})
+                    </button>
+                  </div>
+                </div>
+                {viewMode === 'grouped' && (
+                  <div className="d-flex align-items-center gap-2">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-link text-purple p-0 fs-8 text-decoration-none fw-bold"
+                      onClick={() => {
+                        const allCollapsed = filteredGroups.every((g) => collapsedCompanies[g.company]);
+                        const next: Record<string, boolean> = {};
+                        filteredGroups.forEach((g) => {
+                          next[g.company] = !allCollapsed;
+                        });
+                        setCollapsedCompanies(next);
+                      }}
+                    >
+                      {filteredGroups.every((g) => collapsedCompanies[g.company]) ? 'Expand All Companies' : 'Collapse All Companies'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -710,7 +986,7 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
           <h6 className="fw-bold text-dark mb-1">Querying {platform === 'naukri' ? 'Naukri.com' : 'LinkedIn'} Search Engine...</h6>
           <p className="text-muted fs-7">Fetching real-time job cards matching keywords.</p>
         </div>
-      ) : filteredResults.length === 0 ? (
+      ) : (isGroupedResult && viewMode === 'grouped' ? totalGroupedJobsCount === 0 : filteredResults.length === 0) ? (
         <div className="card-modern p-5 text-center">
           <i className="bi bi-search-heart fs-1 text-muted mb-3 d-block"></i>
           <h5 className="fw-bold text-dark">
@@ -731,126 +1007,86 @@ export const ManualSearchPage: React.FC<ManualSearchPageProps> = ({
         <div className="d-flex flex-column gap-3">
           <div className="d-flex align-items-center justify-content-between px-1">
             <span className="fs-7 fw-bold text-muted">
-              Showing <strong className={platform === 'naukri' ? 'text-danger' : 'text-purple'}>{filteredResults.length}</strong> of {searchResults.length} {platform === 'naukri' ? 'Naukri.com' : 'LinkedIn'} job postings
+              {isGroupedResult && viewMode === 'grouped' ? (
+                <>
+                  Showing <strong className="text-purple">{totalGroupedJobsCount}</strong> jobs across{' '}
+                  <strong className="text-purple">{filteredGroups.length}</strong> target {filteredGroups.length === 1 ? 'company' : 'companies'}
+                </>
+              ) : (
+                <>
+                  Showing <strong className={platform === 'naukri' ? 'text-danger' : 'text-purple'}>{filteredResults.length}</strong> of {searchResults.length} {platform === 'naukri' ? 'Naukri.com' : 'LinkedIn'} job postings
+                </>
+              )}
             </span>
           </div>
 
-          <div className="row g-4">
-            {filteredResults.map((job) => {
-              const isAdded = selectedJobs.some((j) => j.jobId === String(job.job_id));
-
-              return (
-                <div key={job.job_id} className="col-md-6 col-lg-4">
-                  <div className="card-modern p-4 h-100 d-flex flex-column justify-content-between shadow-sm hover-shadow transition">
-                    <div>
-                      {/* Job ID, Platform & Posted Badge Header */}
-                      <div className="d-flex align-items-center justify-content-between mb-2">
-                        <div className="d-flex align-items-center gap-1">
-                          {job.job_source === 'naukri' ? (
-                            <span className="badge bg-danger text-white font-monospace">
-                              <i className="bi bi-briefcase-fill me-1"></i> Naukri
-                            </span>
-                          ) : (
-                            <span className="badge bg-primary text-white font-monospace">
-                              <i className="bi bi-linkedin me-1"></i> LinkedIn
-                            </span>
-                          )}
-                          <span className="badge badge-purple font-monospace">ID: {job.job_id}</span>
+          {isGroupedResult && viewMode === 'grouped' ? (
+            <div className="d-flex flex-column gap-4">
+              {filteredGroups.map((group) => {
+                const isCollapsed = Boolean(collapsedCompanies[group.company]);
+                return (
+                  <div key={group.company} className="card-modern p-4 border shadow-sm">
+                    <div
+                      className="d-flex align-items-center justify-content-between flex-wrap gap-2 cursor-pointer"
+                      onClick={() => toggleCompanyCollapse(group.company)}
+                    >
+                      <div className="d-flex align-items-center gap-2">
+                        <div className="rounded-3 bg-purple-subtle text-purple p-2 d-flex align-items-center justify-content-center" style={{ width: '40px', height: '40px' }}>
+                          <i className="bi bi-building fs-5"></i>
                         </div>
-                        <span className="badge bg-light text-purple border border-purple-light fs-8">
-                          <i className="bi bi-clock-history me-1"></i>
-                          {formatPostedDate(job.posted_date || job.posted_time)}
-                        </span>
+                        <div>
+                          <h6 className="fw-bold mb-0 text-dark d-flex align-items-center gap-2">
+                            {group.company}
+                            <span
+                              className={`badge ${
+                                group.jobs.length > 0 ? 'bg-purple text-white' : 'bg-light text-muted border'
+                              } fs-8`}
+                            >
+                              {group.jobs.length} {group.jobs.length === 1 ? 'Job' : 'Jobs'}
+                            </span>
+                          </h6>
+                          {resultQuery && group.totalRaw !== group.jobs.length && (
+                            <span className="text-muted fs-8">Filtered from {group.totalRaw} total results</span>
+                          )}
+                        </div>
                       </div>
-
-                      {/* Job Title */}
-                      <h6 className="fw-bold text-dark mb-1 text-truncate" title={job.title}>
-                        {job.title}
-                      </h6>
-
-                      {/* Company Name */}
-                      <p className="text-muted fs-7 mb-2 text-truncate">
-                        <i className="bi bi-building me-1 text-purple"></i>
-                        <strong>{job.company_name || 'Employer'}</strong>
-                      </p>
-
-                      {/* Location & Experience Badges */}
-                      <div className="d-flex flex-wrap gap-2 mb-3">
-                        <span className="badge bg-light text-dark border fs-8 text-truncate" style={{ maxWidth: '100%' }}>
-                          <i className="bi bi-geo-alt-fill text-danger me-1"></i>
-                          {job.location || 'Location Not Specified'}
-                        </span>
-                        {(job.experience || job.experience_level || experienceLevel) && (
-                          <span className="badge badge-warning-subtle fs-8">
-                            <i className="bi bi-award-fill me-1"></i> {job.experience || job.experience_level || experienceLevel}
-                          </span>
-                        )}
+                      <div className="d-flex align-items-center gap-2">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-outline-secondary px-3 py-1 fs-8 d-flex align-items-center gap-1"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleCompanyCollapse(group.company);
+                          }}
+                        >
+                          <i className={`bi bi-chevron-${isCollapsed ? 'down' : 'up'}`}></i>
+                          <span>{isCollapsed ? 'Show Jobs' : 'Hide Jobs'}</span>
+                        </button>
                       </div>
                     </div>
 
-                    {/* Actions Row (Read Description, Add to List, Process ATS) */}
-                    <div className="pt-3 border-top d-flex flex-column gap-2">
-                      <div className="d-flex gap-2">
-                        {/* Read Description Button */}
-                        <button
-                          onClick={() => onViewJob(job.job_id, job.job_source || platform, job.job_url)}
-                          className={`btn btn-sm ${job.job_source === 'naukri' ? 'btn-danger' : 'btn-purple'} flex-grow-1 font-semibold d-flex align-items-center justify-content-center gap-1`}
-                        >
-                          <i className="bi bi-eye-fill"></i>
-                          <span>Read Description</span>
-                        </button>
-
-                        {/* Direct Link */}
-                        {job.job_url && (
-                          <a
-                            href={job.job_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="btn btn-sm btn-outline-purple"
-                            title={`View on ${job.job_source === 'naukri' ? 'Naukri' : 'LinkedIn'}`}
-                          >
-                            <i className="bi bi-box-arrow-up-right"></i>
-                          </a>
+                    {!isCollapsed && (
+                      <div className="pt-3 mt-3 border-top">
+                        {group.jobs.length === 0 ? (
+                          <div className="p-3 text-center text-muted bg-light rounded-3 fs-7">
+                            <i className="bi bi-info-circle me-1"></i> No matching active jobs found for {group.company}.
+                          </div>
+                        ) : (
+                          <div className="row g-4">
+                            {group.jobs.map((job) => renderJobCard(job))}
+                          </div>
                         )}
                       </div>
-
-                      <div className="d-flex gap-2">
-                        {/* Add to Selected Jobs List Toggle Button */}
-                        <button
-                          onClick={() =>
-                            onToggleAddToList({
-                              jobId: String(job.job_id),
-                              title: job.title,
-                              company: job.company_name,
-                              location: job.location,
-                            })
-                          }
-                          className={`btn btn-sm flex-grow-1 font-semibold d-flex align-items-center justify-content-center gap-1 ${
-                            isAdded ? 'btn-success text-white' : 'btn-outline-purple'
-                          }`}
-                        >
-                          <i className={`bi ${isAdded ? 'bi-check-circle-fill' : 'bi-plus-circle'}`}></i>
-                          <span>{isAdded ? 'In List' : 'Add to List'}</span>
-                        </button>
-
-                        {/* Process ATS Workflow Button */}
-                        {onStartWorkflow && (
-                          <button
-                            onClick={() => onStartWorkflow(String(job.job_id))}
-                            className="btn btn-sm btn-purple-subtle text-purple border border-purple-light font-semibold d-flex align-items-center justify-content-center gap-1"
-                            title="Process job through ATS Workflow"
-                          >
-                            <i className="bi bi-gear-wide-connected"></i>
-                            <span>Process</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
+                    )}
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="row g-4">
+              {filteredResults.map((job) => renderJobCard(job))}
+            </div>
+          )}
         </div>
       )}
     </div>

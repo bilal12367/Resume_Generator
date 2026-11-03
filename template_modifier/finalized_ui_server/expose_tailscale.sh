@@ -21,7 +21,7 @@ sudo tailscale up \
     --hostname="$TS_HOSTNAME" \
     --operator="$USER" \
     --reset
-
+# sudo tailscale up --authkey=tskey-auth-kPN8DXjyvm11CNTRL-vWdHY7cngHf3uopC73fVJfMYyF4BC5vYj --hostname=bilal1-job-scraper-2 --operator=bilal --reset
 echo "[3/4] Enabling Tailscale Funnel on port $PORT..."
 tailscale funnel --bg --yes "$PORT"
 

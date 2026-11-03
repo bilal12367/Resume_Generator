@@ -6,7 +6,8 @@ POST {{baseUrl}}/search
 Content-Type: application/json
 
 {
-  "keywords": "AI ML Engineer, Full Stack, Accenture, Wipro, TCS, Capgemini",
+  "keywords": "AI Engineer",
+  "target_companies": ["KPMG", "IBM", "Wipro", "Deloitte", "PwC", "Hartford"],
   "locations": "Hyderabad",
   "posted_within": "7d",
   "offset": 0,

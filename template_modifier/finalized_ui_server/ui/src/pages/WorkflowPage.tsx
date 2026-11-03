@@ -47,6 +47,7 @@ interface WorkflowBatch {
   batch_title: string;
   total_jobs: number;
   completed_jobs: number;
+  failed_jobs?: number;
   status: string;
   total_tokens?: number;
   processing_time_seconds?: number;
@@ -80,6 +81,8 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
   const [activeBatchId, setActiveBatchId] = useState<string>('');
   const [batchProfileId, setBatchProfileId] = useState<string>('');
   const [runningBatchATS, setRunningBatchATS] = useState<boolean>(false);
+  const [retryingBatch, setRetryingBatch] = useState<boolean>(false);
+  const [retryingSessionIds, setRetryingSessionIds] = useState<Set<string>>(new Set());
   const centrifugoRef = useRef<CentrifugoClient | null>(null);
 
   // Available Data Dropdowns
@@ -359,6 +362,65 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
       alert("Network error executing batch workflow.");
     } finally {
       setRunningBatchATS(false);
+    }
+  };
+
+  // Handle Retry All Failed Jobs in Batch
+  const handleRetryFailedBatch = async () => {
+    if (!activeBatchId) return;
+    setRetryingBatch(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/workflow/batches/${activeBatchId}/retry-failed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_concurrency: 3 })
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        await fetchSessions();
+        await fetchBatches();
+        if (data.sessions && data.sessions.length > 0) {
+          setActiveSessionId(data.sessions[0].session_id);
+        }
+      } else {
+        const errData = await res.json();
+        alert(`Failed to retry batch: ${errData.detail || 'Unknown error'}`);
+      }
+    } catch (err) {
+      console.error("Batch Retry Error:", err);
+      alert("Network error retrying failed batch jobs.");
+    } finally {
+      setRetryingBatch(false);
+    }
+  };
+
+  // Handle Retry Single Failed Session
+  const handleRetrySession = async (sessionId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setRetryingSessionIds(prev => new Set(prev).add(sessionId));
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/workflow/sessions/${sessionId}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+      });
+
+      if (res.ok) {
+        await fetchSessions();
+        await fetchBatches();
+      } else {
+        const errData = await res.json();
+        alert(`Failed to retry session: ${errData.detail || 'Unknown error'}`);
+      }
+    } catch (err) {
+      console.error("Session Retry Error:", err);
+      alert("Network error retrying session.");
+    } finally {
+      setRetryingSessionIds(prev => {
+        const next = new Set(prev);
+        next.delete(sessionId);
+        return next;
+      });
     }
   };
 
@@ -647,10 +709,17 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                         <strong className="text-purple fs-8 text-truncate me-1" style={{ maxWidth: '140px' }}>
                           {b.batch_title}
                         </strong>
-                        <span className="badge bg-purple text-white fs-9">{b.completed_jobs}/{b.total_jobs}</span>
+                        <div className="d-flex align-items-center gap-1">
+                          <span className="badge bg-purple text-white fs-9">{b.completed_jobs}/{b.total_jobs}</span>
+                          {(b.failed_jobs || 0) > 0 && (
+                            <span className="badge bg-danger text-white fs-9" title={`${b.failed_jobs} failed`}>
+                              <i className="bi bi-exclamation-triangle-fill me-0.5"></i>{b.failed_jobs}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="d-flex align-items-center justify-content-between text-muted fs-9">
-                        <span>Status: <span className="fw-semibold text-capitalize">{b.status}</span></span>
+                        <span>Status: <span className={`fw-semibold text-capitalize ${b.status === 'COMPLETED_WITH_ERRORS' ? 'text-danger' : ''}`}>{b.status === 'COMPLETED_WITH_ERRORS' ? 'Has Failures' : b.status}</span></span>
                         {b.total_tokens ? (
                           <span className="text-purple fw-semibold"><i className="bi bi-cpu me-0.5"></i>{b.total_tokens.toLocaleString()}</span>
                         ) : null}
@@ -1069,6 +1138,7 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                       const batchSessions = sessions.filter(s => s.batch_id === activeBatchId);
                       const totalCount = batchSessions.length;
                       const completedCount = batchSessions.filter(s => s.status === 'ATS_COMPLETED' || s.status === 'PDF_GENERATING' || s.status === 'PDF_COMPLETED').length;
+                      const failedCount = batchSessions.filter(s => s.status === 'FAILED').length;
                       const pct = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
                       const totalBatchTokens = batchSessions.reduce((acc, s) => acc + (s.total_tokens || 0), 0);
                       const totalBatchTime = batchSessions.reduce((acc, s) => acc + (s.processing_time_seconds || 0), 0);
@@ -1080,7 +1150,7 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                           <div className="mb-4 p-3 bg-light rounded-3 border">
                             <div className="row g-2 mb-3">
                               {/* Completed Jobs Stat */}
-                              <div className="col-md-4">
+                              <div className={failedCount > 0 ? 'col-md-3' : 'col-md-4'}>
                                 <div className="p-2.5 bg-white rounded-3 border h-100 d-flex align-items-center gap-2.5 shadow-xs">
                                   <div className="p-2 bg-purple-subtle text-purple rounded-2">
                                     <i className="bi bi-check2-circle fs-5"></i>
@@ -1092,8 +1162,23 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                                 </div>
                               </div>
 
+                              {/* Failed Jobs Stat - Only shown when there are failures */}
+                              {failedCount > 0 && (
+                                <div className="col-md-3">
+                                  <div className="p-2.5 bg-white rounded-3 border border-danger h-100 d-flex align-items-center gap-2.5 shadow-xs" style={{ borderLeftWidth: '3px' }}>
+                                    <div className="p-2 bg-danger-subtle text-danger rounded-2">
+                                      <i className="bi bi-exclamation-triangle-fill fs-5"></i>
+                                    </div>
+                                    <div>
+                                      <small className="text-danger fs-9 d-block fw-bold text-uppercase">Failed Jobs</small>
+                                      <strong className="fs-7 text-danger">{failedCount} Failed</strong>
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
+
                               {/* Token Utilization Stat */}
-                              <div className="col-md-4">
+                              <div className={failedCount > 0 ? 'col-md-3' : 'col-md-4'}>
                                 <div className="p-2.5 bg-white rounded-3 border h-100 d-flex align-items-center gap-2.5 shadow-xs">
                                   <div className="p-2 bg-warning-subtle text-warning rounded-2">
                                     <i className="bi bi-cpu-fill fs-5 text-warning"></i>
@@ -1109,7 +1194,7 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                               </div>
 
                               {/* Workflow Processing Time Stat */}
-                              <div className="col-md-4">
+                              <div className={failedCount > 0 ? 'col-md-3' : 'col-md-4'}>
                                 <div className="p-2.5 bg-white rounded-3 border h-100 d-flex align-items-center gap-2.5 shadow-xs">
                                   <div className="p-2 bg-info-subtle text-info rounded-2">
                                     <i className="bi bi-stopwatch-fill fs-5 text-info"></i>
@@ -1135,8 +1220,53 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                                 role="progressbar"
                                 style={{ width: `${pct}%` }}
                               ></div>
+                              {failedCount > 0 && (
+                                <div
+                                  className="progress-bar bg-danger"
+                                  role="progressbar"
+                                  style={{ width: `${Math.round((failedCount / totalCount) * 100)}%` }}
+                                ></div>
+                              )}
                             </div>
                           </div>
+
+                          {/* Retry All Failed Jobs Banner - Shown only when there are failures */}
+                          {failedCount > 0 && (
+                            <div className="mb-4 p-3 bg-danger-subtle border border-danger rounded-3 shadow-sm">
+                              <div className="d-flex align-items-center justify-content-between flex-wrap gap-2">
+                                <div className="d-flex align-items-center gap-2">
+                                  <i className="bi bi-exclamation-triangle-fill text-danger fs-5"></i>
+                                  <div>
+                                    <strong className="text-danger fs-7 d-block">
+                                      {failedCount} Job{failedCount > 1 ? 's' : ''} Failed to Process
+                                    </strong>
+                                    <small className="text-muted fs-9">
+                                      Click "Retry All Failed" to re-run ATS generation for only the failed jobs, or retry individual jobs below.
+                                    </small>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={handleRetryFailedBatch}
+                                  disabled={retryingBatch}
+                                  className="btn btn-danger fw-bold fs-7 d-flex align-items-center gap-2 px-4 py-2 shadow-sm"
+                                  style={{ minWidth: '180px' }}
+                                >
+                                  {retryingBatch ? (
+                                    <>
+                                      <div className="spinner-border spinner-border-sm text-white" role="status"></div>
+                                      <span>Retrying...</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <i className="bi bi-arrow-repeat fs-5"></i>
+                                      <span>Retry All Failed ({failedCount})</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
                           <h6 className="fw-bold text-dark mb-2 fs-8">Jobs in this Batch (Click any job card to inspect its ATS data & generate PDFs):</h6>
                           <div className="row g-2 mb-3">
@@ -1145,18 +1275,53 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                                 <div
                                   onClick={() => setActiveSessionId(s.session_id)}
                                   className={`p-3 rounded-3 cursor-pointer border transition-all ${
-                                    activeSessionId === s.session_id
-                                      ? 'bg-purple-subtle border-purple shadow-sm'
-                                      : 'bg-light hover-bg-white border-secondary-subtle'
+                                    s.status === 'FAILED'
+                                      ? 'bg-danger-subtle border-danger shadow-sm'
+                                      : activeSessionId === s.session_id
+                                        ? 'bg-purple-subtle border-purple shadow-sm'
+                                        : 'bg-light hover-bg-white border-secondary-subtle'
                                   }`}
                                 >
                                   <div className="d-flex align-items-center justify-content-between mb-1">
                                     <span className="badge bg-white text-dark border fs-9">
                                       ID: {s.job_id}
                                     </span>
-                                    {getStatusBadge(s.status)}
+                                    <div className="d-flex align-items-center gap-1">
+                                      {getStatusBadge(s.status)}
+                                      {/* Individual Retry Button for Failed Jobs */}
+                                      {s.status === 'FAILED' && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => handleRetrySession(s.session_id, e)}
+                                          disabled={retryingSessionIds.has(s.session_id)}
+                                          className="btn btn-sm btn-outline-danger d-flex align-items-center gap-1 py-0 px-1.5 fs-9"
+                                          title="Retry this failed job"
+                                        >
+                                          {retryingSessionIds.has(s.session_id) ? (
+                                            <div className="spinner-border spinner-border-sm text-danger" role="status" style={{ width: '12px', height: '12px' }}></div>
+                                          ) : (
+                                            <i className="bi bi-arrow-repeat"></i>
+                                          )}
+                                          <span>Retry</span>
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
                                   <div className="fw-bold fs-8 text-dark text-truncate mb-1">{s.title}</div>
+
+                                  {/* Error Message Display for Failed Jobs */}
+                                  {s.status === 'FAILED' && s.error_message && (
+                                    <div
+                                      className="mt-1 mb-1 p-2 bg-danger bg-opacity-10 rounded-2 border border-danger border-opacity-25"
+                                      style={{ maxHeight: '60px', overflowY: 'auto' }}
+                                    >
+                                      <small className="text-danger fs-9 d-flex align-items-start gap-1" style={{ lineHeight: 1.3 }}>
+                                        <i className="bi bi-exclamation-circle-fill flex-shrink-0" style={{ marginTop: '1px' }}></i>
+                                        <span className="text-break">{s.error_message}</span>
+                                      </small>
+                                    </div>
+                                  )}
+
                                   <div className="d-flex align-items-center justify-content-between gap-1 mt-2 pt-2 border-top border-light">
                                     <span className="badge bg-light text-muted border fs-9" title="Total Tokens Used">
                                       <i className="bi bi-cpu me-1 text-purple"></i>

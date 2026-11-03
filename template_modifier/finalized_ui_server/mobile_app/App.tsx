@@ -47,7 +47,7 @@ function AppContent() {
             <Text style={styles.splashStatusText}>Connecting to Tailscale Funnel...</Text>
             <View style={styles.splashPill}>
               <Text style={styles.splashHostText}>
-                {ENV_CONFIG.TAILSCALE_HOSTNAME}.taile80bab.ts.net
+                {ENV_CONFIG.TAILSCALE_FUNNEL_URL}
               </Text>
             </View>
           </View>

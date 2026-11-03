@@ -5,6 +5,8 @@ class LinkedInSearchRequest(BaseModel):
     keywords: Union[str, List[str]] = Field(default="Software Engineer", description="Search keywords or job titles")
     locations: Union[str, List[str]] = Field(default="Remote", description="Job location(s)")
     experience_level: Optional[str] = Field(default="", description="Seniority/experience level filter")
+    target_companies: Optional[List[str]] = Field(default=None, description="Target companies list")
+    individual_search: Optional[bool] = Field(default=False, description='Individual Search flag')
     posted_within: Optional[Union[str, int]] = Field(default=None, description="Time filter (e.g. '24h', '1d', '7d')")
     offset: int = Field(default=0, ge=0, description="Starting search offset")
     limit: int = Field(default=10, ge=1, le=50, description="Number of results to return")

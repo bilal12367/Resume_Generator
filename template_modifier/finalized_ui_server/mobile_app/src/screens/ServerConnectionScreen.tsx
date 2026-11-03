@@ -54,7 +54,7 @@ export const ServerConnectionScreen: React.FC<ServerConnectionScreenProps> = ({
       id: 'tailscale',
       title: 'Tailscale Funnel (Live Public)',
       subtitle: 'bilal1-job-scraper-2.taile80bab.ts.net',
-      url: 'https://bilal1-job-scraper-2.taile80bab.ts.net',
+      url: ENV_CONFIG.TAILSCALE_FUNNEL_URL,
       icon: '🔒',
     },
     {

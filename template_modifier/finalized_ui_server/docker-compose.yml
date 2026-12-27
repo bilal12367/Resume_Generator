@@ -63,6 +63,9 @@ services:
     restart: always
     ports:
       - "8000:8000"
+    volumes:
+      - ../template:/app/template:ro
+      - ../output:/app/output
     environment:
       - ENV=docker
       - DB_HOST=mysql
@@ -82,11 +85,7 @@ services:
       context: ./ui
     container_name: finalized_ui
     ports:
-<<<<<<< Updated upstream
-      - "5173:5173"
-=======
       - "3000:3000"
->>>>>>> Stashed changes
     restart: always
     environment:
       - VITE_BACKEND_TARGET=http://server:8000

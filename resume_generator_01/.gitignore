@@ -1,0 +1,6 @@
+.playwright-cli
+
+src/output
+src/screenshots
+backup
+frontend/dist

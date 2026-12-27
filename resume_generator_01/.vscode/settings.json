@@ -1,0 +1,6 @@
+{
+    "python.analysis.diagnosticsSource": "Pylance + Pyrefly",
+    "python.analysis.autoImportCompletions": true,
+    "python.analysis.languageServerMode": "full",
+    "python.analysis.typeCheckingMode": "standard"
+}

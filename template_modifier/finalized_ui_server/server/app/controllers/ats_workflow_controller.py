@@ -513,8 +513,9 @@ async def run_ats_workflow(session_id: str, payload: RunATSWorkflowRequest, db: 
         )
         db.add(gen)
 
-        # 5. Update session status to ATS_COMPLETED
+        # 5. Update session status to ATS_COMPLETED and clear stale PDF links
         session.status = "ATS_COMPLETED"
+        session.pdf_links = None
         session.total_tokens = total_tokens
         session.processing_time_seconds = duration_s
         db.commit()
@@ -620,7 +621,9 @@ async def generate_pdfs_for_session(session_id: str, payload: GeneratePDFRequest
         project_root = get_project_root()
         generation_dir = project_root / "output" / payload.filename
 
-        pdf_files = list(generation_dir.glob("*.pdf")) if generation_dir.exists() else []
+        pdf_files = sorted(generation_dir.glob("*.pdf")) if generation_dir.exists() else []
+        if not pdf_files:
+            raise Exception(f"No PDF files were generated in '{generation_dir}'. Ensure HTML templates exist in '{project_root / 'template'}'.")
 
         import time
         ts = int(time.time())

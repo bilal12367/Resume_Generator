@@ -530,6 +530,67 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
     }
   };
 
+  const handleRegenerateATS = async () => {
+    if (!activeSessionId || !activeSession) return;
+
+    const targetJobId = activeSession.job_id || (selectedJobId === 'custom' ? customJobId.trim() : selectedJobId);
+    const targetProfileId = activeSession.profile_id || (selectedProfileId ? parseInt(selectedProfileId, 10) : 0);
+
+    if (!targetJobId) {
+      alert("No target Job ID associated with this session.");
+      return;
+    }
+
+    const payload: Record<string, any> = { job_id: targetJobId };
+
+    if (targetJobId === 'MANUAL') {
+      if (!manualJobDescription.trim()) {
+        alert("Manual job description text is not stored on this session. Please paste the job description in the Manual Free-Text JD tab to regenerate.");
+        return;
+      }
+      payload.job_description_text = manualJobDescription.trim();
+      if (targetProfileId) {
+        payload.profile_id = targetProfileId;
+      } else if (manualProfileId && manualProfileId !== 'custom') {
+        payload.profile_id = parseInt(manualProfileId, 10);
+      } else if (manualCustomUserData.trim()) {
+        payload.custom_user_data = manualCustomUserData.trim();
+      } else {
+        alert("Please select a candidate user profile or enter custom user data.");
+        return;
+      }
+    } else {
+      if (!targetProfileId) {
+        alert("Please select a candidate user profile.");
+        return;
+      }
+      payload.profile_id = targetProfileId;
+    }
+
+    setRunningATS(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/workflow/sessions/${activeSessionId}/run-ats`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      if (res.ok) {
+        await fetchSessionDetails(activeSessionId);
+        fetchSessions();
+      } else {
+        const errData = await res.json();
+        alert(`ATS Regeneration Failed: ${errData.detail || 'Unknown error'}`);
+        await fetchSessionDetails(activeSessionId);
+      }
+    } catch (err) {
+      console.error("ATS Regeneration Error:", err);
+      alert("Network error regenerating ATS data.");
+    } finally {
+      setRunningATS(false);
+    }
+  };
+
   const handleRunManualATSWorkflow = async () => {
     if (!manualJobDescription.trim()) {
       alert("Please enter a free-text job description.");
@@ -1373,13 +1434,35 @@ export const WorkflowPage: React.FC<WorkflowPageProps> = ({
                       </span>
                     ) : null}
                   </div>
-                  <button
-                    onClick={() => setShowRawATSJson(!showRawATSJson)}
-                    className="btn btn-sm btn-outline-purple d-flex align-items-center gap-1.5 fw-semibold"
-                  >
-                    <i className="bi bi-pencil-square"></i>
-                    {showRawATSJson ? 'Close JSON Editor' : 'Edit / View Raw ATS JSON'}
-                  </button>
+                  <div className="d-flex align-items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleRegenerateATS}
+                      disabled={runningATS || generatingPDFs}
+                      className="btn btn-sm btn-purple d-flex align-items-center gap-1.5 fw-semibold"
+                      title="Re-run AI ATS tailoring for this session"
+                    >
+                      {runningATS ? (
+                        <>
+                          <div className="spinner-border spinner-border-sm text-white" role="status"></div>
+                          <span>Regenerating...</span>
+                        </>
+                      ) : (
+                        <>
+                          <i className="bi bi-arrow-clockwise"></i>
+                          <span>Regenerate ATS</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowRawATSJson(!showRawATSJson)}
+                      className="btn btn-sm btn-outline-purple d-flex align-items-center gap-1.5 fw-semibold"
+                    >
+                      <i className="bi bi-pencil-square"></i>
+                      {showRawATSJson ? 'Close JSON Editor' : 'Edit / View Raw ATS JSON'}
+                    </button>
+                  </div>
                 </div>
 
                 {/* Interview Preparation Guide Highlight */}

@@ -7,22 +7,33 @@ from datetime import datetime
 from bs4 import BeautifulSoup
 from typing import List, Dict, Any, Optional, Union
 from playwright.async_api import async_playwright
-from multiprocessing import Pool
+
 logger = logging.getLogger("LinkedInService")
+DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
 
 class LinkedInService:
     def __init__(self):
         self.playwright = None
         self.browser = None
         self.driver = None
+        self._browser_lock: Optional[asyncio.Lock] = None
+
+    async def _ensure_browser(self):
+        """Lazily initialize a shared Playwright browser instance."""
+        if self._browser_lock is None:
+            self._browser_lock = asyncio.Lock()
+        async with self._browser_lock:
+            if self.playwright is None:
+                self.playwright = await async_playwright().start()
+            if self.browser is None or not self.browser.is_connected():
+                self.browser = await self.playwright.chromium.launch(headless=True)
+        return self.browser
 
     async def get_driver(self):
+        browser = await self._ensure_browser()
         if self.driver is None or self.driver.is_closed():
-            self.playwright = await async_playwright().start()
-            self.browser = await self.playwright.chromium.launch(headless=True)
-            context = await self.browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            )
+            context = await browser.new_context(user_agent=DEFAULT_USER_AGENT)
             self.driver = await context.new_page()
         return self.driver
 
@@ -183,9 +194,13 @@ class LinkedInService:
                     url = f"https://www.linkedin.com/jobs/search/?{urllib.parse.urlencode(params_comp)}"
                 urls.append({'company': comp, 'url': url})
         
-            with Pool(processes=max(1, len(target_companies))) as pool:
-                res = pool.map(self.scrape_job_wrap, urls)
-            return res
+            semaphore = asyncio.Semaphore(5)
+
+            async def _bounded_scrape(item: Dict[str, str]) -> Dict[str, Any]:
+                async with semaphore:
+                    return await self.scrape_job(item)
+
+            return list(await asyncio.gather(*(_bounded_scrape(u) for u in urls)))
         else:
             comp_str = " ".join(target_companies)
             params['keywords'] = f"{kw_str} {comp_str}".strip() if comp_str else kw_str
@@ -209,24 +224,26 @@ class LinkedInService:
         
         # with open('test_processed_json.json', 'w') as f:
         #     json.dump(res, f, indent=5)
-    def scrape_job_wrap(self, url):
-        return asyncio.run(self.scrape_job(url))
-    async def scrape_job(self, url):
+    async def scrape_job(self, url: Dict[str, str]) -> Dict[str, Any]:
+        """Scrape a single company search URL in an isolated browser context."""
+        context = None
         try:
-            driver = await self.get_driver();
-            await driver.goto(url['url'])
-            await driver.wait_for_load_state("domcontentloaded")
-            html_content = await driver.content()
+            browser = await self._ensure_browser()
+            context = await browser.new_context(user_agent=DEFAULT_USER_AGENT)
+            page = await context.new_page()
+            await page.goto(url['url'])
+            await page.wait_for_load_state("domcontentloaded")
+            html_content = await page.content()
             all_jobs = self.parse_job_cards(html_content)
             filtered_list = [job for job in all_jobs if url['company'].lower() in job['company_name'].lower()]
-            # filtered_list = all_jobs
             sorted_list = sorted(filtered_list, key=lambda x: x.get('posted_date', ''), reverse=True)
-            return {'company': url['company'],'jobs': sorted_list}
+            return {'company': url['company'], 'jobs': sorted_list}
         except Exception as e:
-            print(e)
+            logger.warning(f"[LinkedInService] Failed to scrape jobs for {url.get('company')}: {e}")
             return {'company': url['company'], 'jobs': []}
         finally:
-            await self.close()
+            if context:
+                await context.close()
 
     def extract_minimal_desc_and_skills(self, full_description: str) -> tuple[str, List[str]]:
         if not full_description:
@@ -380,10 +397,15 @@ class LinkedInService:
         return self.parse_job_description(html_content, job_id)
 
     async def close(self):
+        if self.driver and not self.driver.is_closed():
+            await self.driver.close()
+        self.driver = None
         if self.browser:
             await self.browser.close()
+            self.browser = None
         if self.playwright:
             await self.playwright.stop()
+            self.playwright = None
 
     async def process_single_job_and_save(self, job_id: str) -> Optional[Dict[str, Any]]:
         """

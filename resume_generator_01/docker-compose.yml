@@ -34,6 +34,9 @@ services:
       POSTGRES_DB: langfuse
     volumes:
       - langfuse_pgdata:/var/lib/postgresql/data
+      - ./scripts/postgres-init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${PG_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d langfuse"]
       interval: 5s
@@ -55,5 +58,72 @@ services:
       NEXTAUTH_SECRET: dev-nextauth-secret
       SALT: dev-salt
 
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: resume-backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BACKEND_HOST: 0.0.0.0
+      BACKEND_PORT: ${BACKEND_PORT:-8000}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://postgres:postgres@postgres:5432/resume_app}
+      PLAYWRIGHT_MCP_URL: http://playwright-mcp:8931/sse
+      LANGFUSE_HOST: http://langfuse:3000
+    volumes:
+      - ./src/db:/app/src/db
+      - ./src/output:/app/src/output
+      - ./src/screenshots:/app/src/screenshots
+    depends_on:
+      postgres:
+        condition: service_healthy
+      playwright-mcp:
+        condition: service_started
+      langfuse:
+        condition: service_started
+    ports:
+      - "${BACKEND_PORT:-8000}:${BACKEND_PORT:-8000}"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-}
+        VITE_API_PREFIX: ${VITE_API_PREFIX:-/api}
+    container_name: resume-frontend
+    restart: unless-stopped
+    environment:
+      NGINX_PORT: ${NGINX_PORT:-80}
+      BACKEND_HOST: ${BACKEND_SERVICE_NAME:-backend}
+      BACKEND_PORT: ${BACKEND_PORT:-8000}
+      API_PREFIX: ${VITE_API_PREFIX:-/api}
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT:-8080}:${NGINX_PORT:-80}"
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: resume-pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@local.dev}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-admin}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./scripts/pgadmin/servers.json:/pgadmin4/servers.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+
 volumes:
   langfuse_pgdata:
+  pgadmin_data:

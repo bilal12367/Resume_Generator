@@ -85,6 +85,7 @@ export function ProcessJobsPage({
   const [downloadingReport, setDownloadingReport] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [previewReportUrl, setPreviewReportUrl] = useState<string | null>(null);
+  const [togglingApplied, setTogglingApplied] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (!activeRun || !ACTIVE_RUN_STATUSES.has(activeRun.status)) {
@@ -154,6 +155,26 @@ export function ProcessJobsPage({
       setReportError(err instanceof Error ? err.message : "Failed to generate report PDF");
     } finally {
       setDownloadingReport(false);
+    }
+  }
+
+  async function handleToggleApplied(jobId: string, applied: boolean) {
+    setReportError(null);
+    setTogglingApplied((prev) => ({ ...prev, [jobId]: true }));
+    try {
+      const updated = await api.setJobApplied(jobId, applied);
+      setHistoryItems((prev) =>
+        prev.map((item) =>
+          item.job_id === jobId ? { ...item, applied: updated.applied } : item
+        )
+      );
+      setHistoryDetails((prev) =>
+        prev && prev.job.job_id === jobId ? { ...prev, applied: updated.applied } : prev
+      );
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : "Failed to update applied status");
+    } finally {
+      setTogglingApplied((prev) => ({ ...prev, [jobId]: false }));
     }
   }
 
@@ -329,6 +350,20 @@ export function ProcessJobsPage({
                       </span>
                     </div>
                     <div className="row-actions">
+                      {item.ats_count > 0 && item.pdf_count > 0 && (
+                        <label
+                          className={`applied-toggle ${item.applied ? "is-applied" : ""}`}
+                          title="Mark whether you have applied to this job"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={item.applied}
+                            disabled={Boolean(togglingApplied[item.job_id])}
+                            onChange={(e) => handleToggleApplied(item.job_id, e.target.checked)}
+                          />
+                          <span>{item.applied ? "Applied" : "Applied?"}</span>
+                        </label>
+                      )}
                       {item.has_summary && <span className="pill pill-running">Summary</span>}
                       {item.ats_count > 0 && <span className="pill pill-success">ATS JSON ({item.ats_count})</span>}
                       {item.pdf_count > 0 && <span className="pill pill-neutral">{item.pdf_count} PDFs</span>}
@@ -740,6 +775,27 @@ export function ProcessJobsPage({
           details={historyDetails}
           loading={loadingDetails}
           error={detailsError}
+          togglingApplied={Boolean(togglingApplied[historyJobId])}
+          onToggleApplied={(applied) => handleToggleApplied(historyJobId, applied)}
+          onAtsUpdated={(updatedRecord, regeneratedPdfs) => {
+            setHistoryDetails((prev) => {
+              if (!prev) return prev;
+              const nextAts = prev.ats_records.map((r) =>
+                r.id === updatedRecord.id ? updatedRecord : r
+              );
+              const nextPdfs =
+                regeneratedPdfs !== null
+                  ? [
+                      ...regeneratedPdfs,
+                      ...prev.pdfs.filter((p) => p.user_id !== updatedRecord.user_id),
+                    ]
+                  : prev.pdfs;
+              return { ...prev, ats_records: nextAts, pdfs: nextPdfs };
+            });
+            if (regeneratedPdfs !== null) {
+              void loadHistory();
+            }
+          }}
           onClose={() => setHistoryJobId(null)}
           onPreviewPdf={(pdf) => setPreviewPdf(pdf)}
           onSummaryGenerated={(summary) =>

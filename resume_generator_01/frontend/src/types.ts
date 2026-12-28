@@ -100,6 +100,7 @@ export interface JobHistoryItem {
   has_summary: boolean;
   ats_count: number;
   pdf_count: number;
+  applied: boolean;
   profiles: string[];
   updated_at: string;
 }
@@ -115,6 +116,7 @@ export interface AtsRecordItem {
 export interface JobFullDetails {
   job: JobDescriptionDetail;
   job_summary: JobSummaryData | null;
+  applied: boolean;
   ats_records: AtsRecordItem[];
   pdfs: PdfMetadataItem[];
 }
@@ -172,6 +174,13 @@ export interface WorkflowRun {
   hitl_candidates: HitlCandidate[];
   errors: Array<{ job_id?: string; node?: string; error?: string }>;
   jobs: WorkflowJobStatus[];
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  display_name: string;
+  created_at: string;
 }
 
 export type NavTab = "search" | "process" | "user-data";

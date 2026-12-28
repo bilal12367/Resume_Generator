@@ -1,4 +1,6 @@
 import type {
+  AtsRecordItem,
+  AuthUser,
   JobCard,
   JobDescriptionDetail,
   JobFullDetails,
@@ -10,8 +12,31 @@ import type {
   WorkflowRun,
 } from "../types";
 
+let unauthorizedHandler: (() => void) | null = null;
+
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
+const API_PREFIX = (() => {
+  const raw = (import.meta.env.VITE_API_PREFIX ?? "/api").trim();
+  if (!raw) return "/api";
+  return `/${raw.replace(/^\/+|\/+$/g, "")}`;
+})();
+
+function apiUrl(path: string): string {
+  const normalized = path.startsWith("/api/")
+    ? `${API_PREFIX}${path.slice(4)}`
+    : path === "/api"
+      ? API_PREFIX
+      : path;
+  return `${API_BASE_URL}${normalized}`;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(apiUrl(url), {
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
@@ -19,11 +44,24 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith("/api/auth/") && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
     let message = `Request failed (${res.status})`;
     try {
       const errBody = await res.json();
       if (errBody?.detail) {
-        message = typeof errBody.detail === "string" ? errBody.detail : JSON.stringify(errBody.detail);
+        if (typeof errBody.detail === "string") {
+          message = errBody.detail;
+        } else if (Array.isArray(errBody.detail)) {
+          message = errBody.detail
+            .map((e: { loc?: unknown[]; msg?: string }) =>
+              `${Array.isArray(e.loc) ? e.loc.join(".") : "field"}: ${e.msg ?? "invalid"}`
+            )
+            .join("; ");
+        } else {
+          message = JSON.stringify(errBody.detail);
+        }
       }
     } catch {
       // Ignore non-JSON error responses
@@ -34,6 +72,30 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getMe(): Promise<{ user: AuthUser }> {
+    return requestJson<{ user: AuthUser }>("/api/auth/me");
+  },
+
+  login(email: string, password: string): Promise<{ user: AuthUser }> {
+    return requestJson<{ user: AuthUser }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    });
+  },
+
+  register(email: string, password: string, display_name: string): Promise<{ user: AuthUser }> {
+    return requestJson<{ user: AuthUser }>("/api/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ email, password, display_name }),
+    });
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>("/api/auth/logout", {
+      method: "POST",
+    });
+  },
+
   listUserProfiles(): Promise<UserProfileRecord[]> {
     return requestJson<UserProfileRecord[]>("/api/user-data");
   },
@@ -102,6 +164,42 @@ export const api = {
     return requestJson<JobFullDetails>(`/api/jobs/${encodeURIComponent(jobId)}/details`);
   },
 
+  setJobApplied(
+    jobId: string,
+    applied: boolean
+  ): Promise<{ job_id: string; applied: boolean; status: string }> {
+    return requestJson<{ job_id: string; applied: boolean; status: string }>(
+      `/api/jobs/${encodeURIComponent(jobId)}/applied`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ applied }),
+      }
+    );
+  },
+
+  updateAtsJson(
+    atsRecordId: string,
+    ats_json: Record<string, unknown>,
+    regenerate_pdfs = false
+  ): Promise<{ ats_record: AtsRecordItem; pdfs: PdfMetadataItem[] | null }> {
+    return requestJson<{ ats_record: AtsRecordItem; pdfs: PdfMetadataItem[] | null }>(
+      `/api/ats/${encodeURIComponent(atsRecordId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ ats_json, regenerate_pdfs }),
+      }
+    );
+  },
+
+  regenerateAtsPdfs(
+    atsRecordId: string
+  ): Promise<{ ats_record_id: string; job_id: string; pdfs: PdfMetadataItem[] }> {
+    return requestJson<{ ats_record_id: string; job_id: string; pdfs: PdfMetadataItem[] }>(
+      `/api/ats/${encodeURIComponent(atsRecordId)}/regenerate-pdfs`,
+      { method: "POST" }
+    );
+  },
+
   listSavedJobs(): Promise<JobCard[]> {
     return requestJson<JobCard[]>("/api/jobs/saved");
   },
@@ -151,7 +249,7 @@ export const api = {
   },
 
   pdfUrl(pdfId: string, inline = false): string {
-    return `/api/pdfs/${encodeURIComponent(pdfId)}/download${inline ? "?inline=1" : ""}`;
+    return apiUrl(`/api/pdfs/${encodeURIComponent(pdfId)}/download${inline ? "?inline=1" : ""}`);
   },
 
   historyReportPdfUrl(userId?: string, inline = false): string {
@@ -159,12 +257,17 @@ export const api = {
     if (userId) params.set("user_id", userId);
     if (inline) params.set("inline", "1");
     const qs = params.toString();
-    return `/api/jobs/history/report-pdf${qs ? `?${qs}` : ""}`;
+    return apiUrl(`/api/jobs/history/report-pdf${qs ? `?${qs}` : ""}`);
   },
 
   async downloadHistoryReportPdf(userId?: string): Promise<void> {
-    const res = await fetch(this.historyReportPdfUrl(userId, false));
+    const res = await fetch(this.historyReportPdfUrl(userId, false), {
+      credentials: "include",
+    });
     if (!res.ok) {
+      if (res.status === 401 && unauthorizedHandler) {
+        unauthorizedHandler();
+      }
       let message = `Failed to generate report PDF (${res.status})`;
       try {
         const errBody = await res.json();

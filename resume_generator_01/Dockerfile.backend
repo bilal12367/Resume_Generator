@@ -1,0 +1,22 @@
+FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-cache \
+    && /app/.venv/bin/playwright install --with-deps chromium
+
+COPY src ./src
+
+ENV PYTHONPATH=/app/src
+ENV PYTHONUNBUFFERED=1
+ENV BACKEND_HOST=0.0.0.0
+ENV BACKEND_PORT=8000
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "exec /app/.venv/bin/uvicorn api.app:app --host ${BACKEND_HOST} --port ${BACKEND_PORT}"]

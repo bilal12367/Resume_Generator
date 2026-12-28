@@ -14,7 +14,7 @@ from config.observability import (
     flush_langfuse,
     make_langfuse_handler,
 )
-from db.connection import DEFAULT_DB_PATH
+from db.connection import DEFAULT_APPLY_CHECKPOINT_DB_PATH
 from entity.jobs import GeneratedResumePDFEntity, JobDescription
 from workflow.ats_generator_workflow import build_app
 
@@ -101,6 +101,7 @@ class WorkflowRunManager:
         job_ids: list[str],
         auto_confirm_hitl: bool = True,
         max_concurrency: int = 2,
+        owner_user_id: Optional[str] = None,
     ) -> dict[str, Any]:
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         clean_ids = [j.strip() for j in job_ids if j.strip()]
@@ -124,6 +125,7 @@ class WorkflowRunManager:
         record: dict[str, Any] = {
             "run_id": run_id,
             "thread_id": f"ui_{run_id}",
+            "owner_user_id": owner_user_id,
             "profile_name": profile_name,
             "user_data": user_data,
             "job_ids": ordered_ids,
@@ -163,9 +165,14 @@ class WorkflowRunManager:
         self._tasks[run_id] = task
         return self.serialize_run(run_id)
 
-    def resume_run(self, run_id: str, selected_job_ids: list[str]) -> dict[str, Any]:
+    def resume_run(
+        self,
+        run_id: str,
+        selected_job_ids: list[str],
+        owner_user_id: Optional[str] = None,
+    ) -> dict[str, Any]:
         record = self.runs.get(run_id)
-        if not record:
+        if not record or (owner_user_id is not None and record.get("owner_user_id") != owner_user_id):
             raise KeyError(f"Run {run_id} not found")
         if record["status"] != "awaiting_hitl":
             raise ValueError(f"Run {run_id} is not awaiting HITL (status={record['status']})")
@@ -265,7 +272,7 @@ class WorkflowRunManager:
         run_cfg["max_concurrency"] = record["max_concurrency"]
 
         try:
-            async with AsyncSqliteSaver.from_conn_string(str(DEFAULT_DB_PATH)) as checkpointer:
+            async with AsyncSqliteSaver.from_conn_string(str(DEFAULT_APPLY_CHECKPOINT_DB_PATH)) as checkpointer:
                 workflow_app = build_app(checkpointer=checkpointer)
                 current_input = initial_input
                 while True:
@@ -303,14 +310,15 @@ class WorkflowRunManager:
             with get_sql_session() as db:
                 for jid, jstate in record["jobs"].items():
                     if jstate["stage"] not in ("failed", "skipped") and not jstate["pdfs"]:
-                        rows = (
-                            db.query(GeneratedResumePDFEntity)
-                            .filter(
-                                GeneratedResumePDFEntity.job_id == jid,
-                                GeneratedResumePDFEntity.user_id == record["profile_name"],
-                            )
-                            .all()
+                        pdf_q = db.query(GeneratedResumePDFEntity).filter(
+                            GeneratedResumePDFEntity.job_id == jid,
+                            GeneratedResumePDFEntity.user_id == record["profile_name"],
                         )
+                        if record.get("owner_user_id") is not None:
+                            pdf_q = pdf_q.filter(
+                                GeneratedResumePDFEntity.owner_user_id == record["owner_user_id"]
+                            )
+                        rows = pdf_q.all()
                         if rows:
                             jstate["pdfs"] = [
                                 {
@@ -350,9 +358,9 @@ class WorkflowRunManager:
             record["updated_at"] = _now_iso()
             flush_langfuse(handler)
 
-    def serialize_run(self, run_id: str) -> dict[str, Any]:
+    def serialize_run(self, run_id: str, owner_user_id: Optional[str] = None) -> dict[str, Any]:
         record = self.runs.get(run_id)
-        if not record:
+        if not record or (owner_user_id is not None and record.get("owner_user_id") != owner_user_id):
             raise KeyError(f"Run {run_id} not found")
         return {
             "run_id": record["run_id"],
@@ -368,9 +376,13 @@ class WorkflowRunManager:
             "jobs": [record["jobs"][jid] for jid in record["job_ids"] if jid in record["jobs"]],
         }
 
-    def list_runs(self) -> list[dict[str, Any]]:
+    def list_runs(self, owner_user_id: Optional[str] = None) -> list[dict[str, Any]]:
         return sorted(
-            (self.serialize_run(rid) for rid in self.runs),
+            (
+                self.serialize_run(rid)
+                for rid, rec in self.runs.items()
+                if owner_user_id is None or rec.get("owner_user_id") == owner_user_id
+            ),
             key=lambda r: r["created_at"],
             reverse=True,
         )

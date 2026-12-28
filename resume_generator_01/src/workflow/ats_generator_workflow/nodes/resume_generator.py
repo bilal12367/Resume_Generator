@@ -3,6 +3,7 @@ from typing import Any, Optional
 
 from config.dependency import get_sql_session
 from entity.jobs import GeneratedResumePDFEntity, UserResumeATSEntity
+from service.auth_service import resolve_profile_owner_id
 from service.pdf_generator import PDFGenerator
 from workflow.ats_generator_workflow.nodes.decorators import handle_errors
 from workflow.ats_generator_workflow.state import AtsWorkerState
@@ -53,15 +54,20 @@ class ResumeGenerator:
 
         saved_metadata: list[dict[str, Any]] = []
         with get_sql_session() as db:
-            db.query(GeneratedResumePDFEntity).filter(
+            owner_user_id = resolve_profile_owner_id(db, user_id)
+            del_q = db.query(GeneratedResumePDFEntity).filter(
                 GeneratedResumePDFEntity.job_id == job_id,
                 GeneratedResumePDFEntity.user_id == user_id,
-            ).delete(synchronize_session=False)
+            )
+            if owner_user_id is not None:
+                del_q = del_q.filter(GeneratedResumePDFEntity.owner_user_id == owner_user_id)
+            del_q.delete(synchronize_session=False)
 
             for file_info in generated_files:
                 entity = GeneratedResumePDFEntity(
                     job_id=job_id,
                     user_id=user_id,
+                    owner_user_id=owner_user_id,
                     ats_record_id=ats_record_id,
                     template_name=file_info["template_name"],
                     file_name=file_info["file_name"],

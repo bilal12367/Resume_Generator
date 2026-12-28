@@ -28,6 +28,7 @@ def _resolve_job_url(job_id: str, jd_row: Optional[JobDescription]) -> str:
 
 def collect_applied_report_entries(
     user_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Collects jobs that have BOTH generated ATS JSON and generated PDFs."""
     clean_uid = user_id.strip() if user_id else ""
@@ -35,6 +36,9 @@ def collect_applied_report_entries(
     with get_sql_session() as db:
         ats_q = db.query(UserResumeATSEntity)
         pdf_q = db.query(GeneratedResumePDFEntity)
+        if owner_user_id is not None:
+            ats_q = ats_q.filter(UserResumeATSEntity.owner_user_id == owner_user_id)
+            pdf_q = pdf_q.filter(GeneratedResumePDFEntity.owner_user_id == owner_user_id)
         if clean_uid:
             ats_q = ats_q.filter(UserResumeATSEntity.user_id == clean_uid)
             pdf_q = pdf_q.filter(GeneratedResumePDFEntity.user_id == clean_uid)
@@ -130,9 +134,10 @@ def collect_applied_report_entries(
 async def generate_history_report_pdf(
     user_id: Optional[str] = None,
     output_dir: Optional[Path | str] = None,
+    owner_user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Renders a Resident-Evil-styled multi-page PDF dossier report for ATS+PDF jobs."""
-    entries = collect_applied_report_entries(user_id=user_id)
+    entries = collect_applied_report_entries(user_id=user_id, owner_user_id=owner_user_id)
     if not entries:
         raise ValueError(
             "No jobs found with both ATS generated and PDF generated records."

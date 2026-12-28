@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import JSON, Boolean, DateTime, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -11,6 +11,9 @@ class UserDataEntity(Base):
     __tablename__ = "user_data"
 
     session_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
     user_data_json: Mapped[str] = mapped_column(Text, default="{}")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -28,6 +31,9 @@ class UserApplicationProfileEntity(Base):
     __tablename__ = "user_application_profiles"
 
     user_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
 
     # Structured Name & Contact
     first_name: Mapped[str] = mapped_column(String(128), default="")

@@ -1,7 +1,7 @@
-import { useState } from "react";
-import { Check, Copy, Download, ExternalLink, FileJson, FileText, Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Copy, Download, ExternalLink, FileJson, FileText, Loader2, Pencil, RefreshCw, Save, X } from "lucide-react";
 import { api } from "../api/client";
-import { getLinkedInJobUrl, type JobFullDetails, type PdfMetadataItem } from "../types";
+import { getLinkedInJobUrl, type AtsRecordItem, type JobFullDetails, type PdfMetadataItem } from "../types";
 import { JobSummarySection } from "./JobSummarySection";
 import { ReNoteModal } from "./ReNoteModal";
 
@@ -10,6 +10,9 @@ interface JobHistoryDetailsModalProps {
   details: JobFullDetails | null;
   loading: boolean;
   error: string | null;
+  togglingApplied?: boolean;
+  onToggleApplied?: (applied: boolean) => void;
+  onAtsUpdated?: (updatedRecord: AtsRecordItem, regeneratedPdfs: PdfMetadataItem[] | null) => void;
   onClose: () => void;
   onPreviewPdf: (pdf: PdfMetadataItem) => void;
   onSummaryGenerated: (summary: JobFullDetails["job_summary"]) => void;
@@ -20,18 +23,111 @@ export function JobHistoryDetailsModal({
   details,
   loading,
   error,
+  togglingApplied = false,
+  onToggleApplied,
+  onAtsUpdated,
   onClose,
   onPreviewPdf,
   onSummaryGenerated,
 }: JobHistoryDetailsModalProps) {
   const [selectedAtsIdx, setSelectedAtsIdx] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [isEditingAts, setIsEditingAts] = useState(false);
+  const [atsDraft, setAtsDraft] = useState("");
+  const [atsSaving, setAtsSaving] = useState(false);
+  const [regeneratingPdfs, setRegeneratingPdfs] = useState(false);
+  const [atsError, setAtsError] = useState<string | null>(null);
+  const [atsNotice, setAtsNotice] = useState<string | null>(null);
 
   const job = details?.job;
   const atsRecords = details?.ats_records ?? [];
   const activeAts = atsRecords[selectedAtsIdx] ?? atsRecords[0] ?? null;
   const pdfs = details?.pdfs ?? [];
+  const canMarkApplied = atsRecords.length > 0 && pdfs.length > 0;
+  const isApplied = Boolean(details?.applied);
   const linkedInUrl = getLinkedInJobUrl(jobId, job?.job_url);
+
+  useEffect(() => {
+    setIsEditingAts(false);
+    setAtsError(null);
+    setAtsNotice(null);
+    if (activeAts) {
+      setAtsDraft(JSON.stringify(activeAts.ats_json, null, 2));
+    } else {
+      setAtsDraft("");
+    }
+  }, [jobId, activeAts?.id]);
+
+  function startEditingAts() {
+    if (!activeAts) return;
+    setAtsDraft(JSON.stringify(activeAts.ats_json, null, 2));
+    setAtsError(null);
+    setAtsNotice(null);
+    setIsEditingAts(true);
+  }
+
+  function cancelEditingAts() {
+    setIsEditingAts(false);
+    setAtsError(null);
+    if (activeAts) {
+      setAtsDraft(JSON.stringify(activeAts.ats_json, null, 2));
+    }
+  }
+
+  async function handleSaveAts(regeneratePdfs: boolean) {
+    if (!activeAts) return;
+    setAtsError(null);
+    setAtsNotice(null);
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(atsDraft);
+    } catch (err) {
+      setAtsError(`Invalid JSON syntax: ${err instanceof Error ? err.message : "Parse error"}`);
+      return;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      setAtsError("ATS JSON must be a JSON object.");
+      return;
+    }
+
+    setAtsSaving(true);
+    try {
+      const res = await api.updateAtsJson(
+        activeAts.id,
+        parsed as Record<string, unknown>,
+        regeneratePdfs
+      );
+      onAtsUpdated?.(res.ats_record, res.pdfs);
+      setIsEditingAts(false);
+      setAtsDraft(JSON.stringify(res.ats_record.ats_json, null, 2));
+      setAtsNotice(
+        regeneratePdfs
+          ? `Saved ATS JSON and regenerated ${res.pdfs?.length ?? 0} PDF(s).`
+          : "Saved ATS JSON."
+      );
+    } catch (err) {
+      setAtsError(err instanceof Error ? err.message : "Failed to save ATS JSON");
+    } finally {
+      setAtsSaving(false);
+    }
+  }
+
+  async function handleRegenerateOnly() {
+    if (!activeAts) return;
+    setAtsError(null);
+    setAtsNotice(null);
+    setRegeneratingPdfs(true);
+    try {
+      const res = await api.regenerateAtsPdfs(activeAts.id);
+      onAtsUpdated?.(activeAts, res.pdfs);
+      setAtsNotice(`Regenerated ${res.pdfs.length} PDF(s) from current ATS JSON.`);
+    } catch (err) {
+      setAtsError(err instanceof Error ? err.message : "Failed to regenerate PDFs");
+    } finally {
+      setRegeneratingPdfs(false);
+    }
+  }
 
   async function handleCopyJson() {
     if (!activeAts) return;
@@ -50,11 +146,27 @@ export function JobHistoryDetailsModal({
       title={job?.title || `Job #${jobId}`}
       subtitle={`File ID: ${jobId}${job?.company_name ? ` · ${job.company_name}` : ""}${job?.location ? ` · ${job.location}` : ""}`}
       headerActions={
-        linkedInUrl ? (
-          <a className="re-note-btn" href={linkedInUrl} target="_blank" rel="noreferrer">
-            <ExternalLink size={13} /> View on LinkedIn
-          </a>
-        ) : undefined
+        <div className="row-actions">
+          {canMarkApplied && onToggleApplied && (
+            <label
+              className={`applied-toggle ${isApplied ? "is-applied" : ""}`}
+              title="Mark whether you have applied to this job"
+            >
+              <input
+                type="checkbox"
+                checked={isApplied}
+                disabled={togglingApplied}
+                onChange={(e) => onToggleApplied(e.target.checked)}
+              />
+              <span>{isApplied ? "Applied" : "Applied?"}</span>
+            </label>
+          )}
+          {linkedInUrl && (
+            <a className="re-note-btn" href={linkedInUrl} target="_blank" rel="noreferrer">
+              <ExternalLink size={13} /> View on LinkedIn
+            </a>
+          )}
+        </div>
       }
       onClose={onClose}
     >
@@ -107,14 +219,81 @@ export function JobHistoryDetailsModal({
                     ))}
                   </select>
                 )}
-                {activeAts && (
-                  <button type="button" className="re-note-btn" onClick={handleCopyJson}>
-                    {copied ? <Check size={13} /> : <Copy size={13} />}
-                    {copied ? "Copied" : "Copy JSON"}
-                  </button>
+                {activeAts && !isEditingAts && (
+                  <>
+                    <button
+                      type="button"
+                      className="re-note-btn"
+                      onClick={startEditingAts}
+                      disabled={regeneratingPdfs}
+                    >
+                      <Pencil size={13} /> Edit JSON
+                    </button>
+                    <button
+                      type="button"
+                      className="re-note-btn re-note-btn-primary"
+                      onClick={handleRegenerateOnly}
+                      disabled={regeneratingPdfs}
+                    >
+                      {regeneratingPdfs ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <RefreshCw size={13} />
+                      )}
+                      {regeneratingPdfs ? "Regenerating..." : "Regenerate PDFs"}
+                    </button>
+                    <button type="button" className="re-note-btn" onClick={handleCopyJson}>
+                      {copied ? <Check size={13} /> : <Copy size={13} />}
+                      {copied ? "Copied" : "Copy JSON"}
+                    </button>
+                  </>
+                )}
+                {activeAts && isEditingAts && (
+                  <>
+                    <button
+                      type="button"
+                      className="re-note-btn"
+                      onClick={cancelEditingAts}
+                      disabled={atsSaving}
+                    >
+                      <X size={13} /> Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="re-note-btn"
+                      onClick={() => handleSaveAts(false)}
+                      disabled={atsSaving}
+                    >
+                      <Save size={13} /> {atsSaving ? "Saving..." : "Save JSON"}
+                    </button>
+                    <button
+                      type="button"
+                      className="re-note-btn re-note-btn-primary"
+                      onClick={() => handleSaveAts(true)}
+                      disabled={atsSaving}
+                    >
+                      {atsSaving ? (
+                        <Loader2 size={13} className="spin" />
+                      ) : (
+                        <RefreshCw size={13} />
+                      )}
+                      {atsSaving ? "Saving & Rendering..." : "Save & Regenerate PDFs"}
+                    </button>
+                  </>
                 )}
               </div>
             </h3>
+
+            {atsError && (
+              <div className="alert alert-error" style={{ marginBottom: 10 }}>
+                {atsError}
+              </div>
+            )}
+            {atsNotice && (
+              <div className="alert alert-success" style={{ marginBottom: 10 }}>
+                {atsNotice}
+              </div>
+            )}
 
             {!activeAts ? (
               <p className="re-note-text" style={{ opacity: 0.75 }}>
@@ -128,7 +307,17 @@ export function JobHistoryDetailsModal({
                     ? ` · Created: ${new Date(activeAts.created_at).toLocaleString()}`
                     : ""}
                 </div>
-                <pre className="re-note-json">{JSON.stringify(activeAts.ats_json, null, 2)}</pre>
+                {isEditingAts ? (
+                  <textarea
+                    className="re-note-json re-note-json-editor"
+                    value={atsDraft}
+                    onChange={(e) => setAtsDraft(e.target.value)}
+                    spellCheck={false}
+                    aria-label="Edit ATS generated JSON"
+                  />
+                ) : (
+                  <pre className="re-note-json">{JSON.stringify(activeAts.ats_json, null, 2)}</pre>
+                )}
               </div>
             )}
           </div>

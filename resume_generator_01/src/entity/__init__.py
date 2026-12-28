@@ -1,3 +1,4 @@
+from entity.auth import AuthSessionEntity, UserEntity
 from entity.jobs import (
     GeneratedResumePDFEntity,
     JobApplicationEntity,
@@ -9,6 +10,7 @@ from entity.jobs import (
 from entity.user_data import UserApplicationProfileEntity, UserDataEntity
 
 __all__ = [
+    "AuthSessionEntity",
     "GeneratedResumePDFEntity",
     "JobApplicationEntity",
     "JobDescription",
@@ -16,5 +18,6 @@ __all__ = [
     "PortalCredentialEntity",
     "UserApplicationProfileEntity",
     "UserDataEntity",
+    "UserEntity",
     "UserResumeATSEntity",
 ]

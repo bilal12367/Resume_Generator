@@ -6,22 +6,36 @@ from pathlib import Path
 from typing import Any, Optional
 import uuid
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from api.workflow_runner import run_manager
 from config.dependency import get_sql_session
+from entity.auth import UserEntity
 from entity.jobs import (
     GeneratedResumePDFEntity,
     JobApplicationEntity,
     JobDescription,
     JobSummaryEntity,
+    PortalCredentialEntity,
     UserResumeATSEntity,
 )
-from entity.user_data import UserDataEntity
+from entity.user_data import UserApplicationProfileEntity, UserDataEntity
+from schema.ats_resume_schema import UserDataSchema
+from service.auth_service import (
+    SESSION_COOKIE_NAME,
+    authenticate_user,
+    clear_session_cookie,
+    create_auth_session,
+    delete_auth_session,
+    get_current_user,
+    register_user,
+    serialize_auth_user,
+    set_session_cookie,
+)
 from service.linkedin_service import LinkedInService
 from service.pdf_generator import get_project_root
 from service.report_generator import generate_history_report_pdf
@@ -31,6 +45,7 @@ from tools.credentials import (
     upsert_portal_credential,
 )
 from workflow.ats_generator_workflow.nodes.llm_job_summarizer import LLM_Job_Summarizer
+from workflow.ats_generator_workflow.nodes.resume_generator import ResumeGenerator
 from workflow.ats_generator_workflow.state import AtsWorkerState
 from langfuse.decorators import observe, langfuse_context
 
@@ -48,6 +63,17 @@ langfuse_context.configure(
 
 _SRC_DIR = Path(__file__).resolve().parents[1]
 _SAMPLE_USER_DATA_PATH = _SRC_DIR / "data" / "bilal_resume_data_ai.json"
+
+
+class AuthRegisterRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=256)
+    password: str = Field(..., min_length=6, max_length=128)
+    display_name: str = Field(default="", max_length=128)
+
+
+class AuthLoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=256)
+    password: str = Field(..., min_length=1, max_length=128)
 
 
 class UserDataPayload(BaseModel):
@@ -93,6 +119,15 @@ class ManualJobRequest(BaseModel):
     raw_description: str = Field(..., min_length=1)
 
 
+class JobAppliedUpdateRequest(BaseModel):
+    applied: bool
+
+
+class AtsJsonUpdateRequest(BaseModel):
+    ats_json: dict[str, Any]
+    regenerate_pdfs: bool = False
+
+
 class CredentialUpsertRequest(BaseModel):
     user_id: str = Field(default="default", min_length=1, max_length=128)
     domain: str = Field(..., min_length=1, max_length=256)
@@ -105,7 +140,7 @@ def _seed_default_profile_if_empty() -> None:
     if not _SAMPLE_USER_DATA_PATH.exists():
         return
     with get_sql_session() as db:
-        if db.query(UserDataEntity).count() == 0:
+        if db.query(UserDataEntity).count() == 0 and db.query(UserEntity).count() == 0:
             sample_json = _SAMPLE_USER_DATA_PATH.read_text(encoding="utf-8")
             db.add(
                 UserDataEntity(
@@ -163,31 +198,86 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/auth/register", status_code=201)
+def auth_register(payload: AuthRegisterRequest, response: Response) -> dict[str, Any]:
+    try:
+        user = register_user(
+            email=payload.email,
+            password=payload.password,
+            display_name=payload.display_name,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        code = 409 if "already exists" in msg.lower() else 400
+        raise HTTPException(status_code=code, detail=msg) from exc
+
+    raw_token = create_auth_session(user.id)
+    set_session_cookie(response, raw_token)
+    return {"user": serialize_auth_user(user)}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: AuthLoginRequest, response: Response) -> dict[str, Any]:
+    user = authenticate_user(email=payload.email, password=payload.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    raw_token = create_auth_session(user.id)
+    set_session_cookie(response, raw_token)
+    return {"user": serialize_auth_user(user)}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(
+    response: Response,
+    session_token: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> dict[str, bool]:
+    delete_auth_session(session_token)
+    clear_session_cookie(response)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(current_user: UserEntity = Depends(get_current_user)) -> dict[str, Any]:
+    return {"user": serialize_auth_user(current_user)}
+
+
 @app.get("/api/user-data/template-sample")
-def get_template_sample() -> dict[str, Any]:
+def get_template_sample(_: UserEntity = Depends(get_current_user)) -> dict[str, Any]:
     if not _SAMPLE_USER_DATA_PATH.exists():
         raise HTTPException(status_code=404, detail="Sample template JSON not found")
     return json.loads(_SAMPLE_USER_DATA_PATH.read_text(encoding="utf-8"))
 
 
 @app.get("/api/user-data")
-def list_user_data() -> list[dict[str, Any]]:
+def list_user_data(current_user: UserEntity = Depends(get_current_user)) -> list[dict[str, Any]]:
     with get_sql_session() as db:
-        rows = db.query(UserDataEntity).order_by(UserDataEntity.updated_at.desc()).all()
+        rows = (
+            db.query(UserDataEntity)
+            .filter(UserDataEntity.owner_user_id == current_user.id)
+            .order_by(UserDataEntity.updated_at.desc())
+            .all()
+        )
         return [_serialize_user_profile(row) for row in rows]
 
 
 @app.get("/api/user-data/{profile_name}")
-def get_user_data(profile_name: str) -> dict[str, Any]:
+def get_user_data(
+    profile_name: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     with get_sql_session() as db:
         row = db.get(UserDataEntity, profile_name)
-        if row is None:
+        if row is None or row.owner_user_id != current_user.id:
             raise HTTPException(status_code=404, detail=f"Profile '{profile_name}' not found")
         return _serialize_user_profile(row)
 
 
 @app.post("/api/user-data", status_code=201)
-def create_user_data(payload: UserDataPayload) -> dict[str, Any]:
+def create_user_data(
+    payload: UserDataPayload,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     name = payload.profile_name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="profile_name cannot be empty")
@@ -196,10 +286,11 @@ def create_user_data(payload: UserDataPayload) -> dict[str, Any]:
         if existing is not None:
             raise HTTPException(
                 status_code=409,
-                detail=f"Profile '{name}' already exists. Pick a unique profile name or edit it.",
+                detail=f"Profile name '{name}' is already in use. Pick a unique profile name.",
             )
         row = UserDataEntity(
             session_id=name,
+            owner_user_id=current_user.id,
             user_data_json=json.dumps(payload.data),
             updated_at=datetime.now(timezone.utc),
         )
@@ -210,10 +301,14 @@ def create_user_data(payload: UserDataPayload) -> dict[str, Any]:
 
 
 @app.put("/api/user-data/{profile_name}")
-def update_user_data(profile_name: str, payload: UserDataUpdatePayload) -> dict[str, Any]:
+def update_user_data(
+    profile_name: str,
+    payload: UserDataUpdatePayload,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     with get_sql_session() as db:
         row = db.get(UserDataEntity, profile_name)
-        if row is None:
+        if row is None or row.owner_user_id != current_user.id:
             raise HTTPException(status_code=404, detail=f"Profile '{profile_name}' not found")
 
         new_name = payload.new_profile_name.strip() if payload.new_profile_name else profile_name
@@ -221,15 +316,28 @@ def update_user_data(profile_name: str, payload: UserDataUpdatePayload) -> dict[
             if db.get(UserDataEntity, new_name) is not None:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Profile '{new_name}' already exists. Pick a unique name.",
+                    detail=f"Profile name '{new_name}' is already in use. Pick a unique name.",
                 )
             db.delete(row)
             row = UserDataEntity(
                 session_id=new_name,
+                owner_user_id=current_user.id,
                 user_data_json=json.dumps(payload.data),
                 updated_at=datetime.now(timezone.utc),
             )
             db.add(row)
+            # Keep user-scoped references linked when a profile is renamed
+            for model in (
+                UserApplicationProfileEntity,
+                UserResumeATSEntity,
+                GeneratedResumePDFEntity,
+                PortalCredentialEntity,
+                JobApplicationEntity,
+            ):
+                db.query(model).filter(
+                    model.owner_user_id == current_user.id,
+                    model.user_id == profile_name,
+                ).update({model.user_id: new_name}, synchronize_session=False)
         else:
             row.user_data_json = json.dumps(payload.data)
             row.updated_at = datetime.now(timezone.utc)
@@ -240,10 +348,13 @@ def update_user_data(profile_name: str, payload: UserDataUpdatePayload) -> dict[
 
 
 @app.delete("/api/user-data/{profile_name}")
-def delete_user_data(profile_name: str) -> dict[str, str]:
+def delete_user_data(
+    profile_name: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, str]:
     with get_sql_session() as db:
         row = db.get(UserDataEntity, profile_name)
-        if row is None:
+        if row is None or row.owner_user_id != current_user.id:
             raise HTTPException(status_code=404, detail=f"Profile '{profile_name}' not found")
         db.delete(row)
         db.commit()
@@ -251,7 +362,10 @@ def delete_user_data(profile_name: str) -> dict[str, str]:
 
 
 @app.post("/api/jobs/search")
-async def search_jobs(payload: JobSearchRequest) -> dict[str, Any]:
+async def search_jobs(
+    payload: JobSearchRequest,
+    _: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     svc = LinkedInService()
     try:
         raw_results = await svc.search_jobs(
@@ -288,9 +402,32 @@ async def search_jobs(payload: JobSearchRequest) -> dict[str, Any]:
 
 
 @app.get("/api/jobs/saved")
-def list_saved_jobs() -> list[dict[str, Any]]:
+def list_saved_jobs(current_user: UserEntity = Depends(get_current_user)) -> list[dict[str, Any]]:
     with get_sql_session() as db:
-        rows = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+        processed_jids = {
+            jid
+            for (jid,) in (
+                db.query(UserResumeATSEntity.job_id)
+                .filter(UserResumeATSEntity.owner_user_id == current_user.id)
+                .all()
+                + db.query(GeneratedResumePDFEntity.job_id)
+                .filter(GeneratedResumePDFEntity.owner_user_id == current_user.id)
+                .all()
+                + db.query(JobApplicationEntity.job_id)
+                .filter(JobApplicationEntity.owner_user_id == current_user.id)
+                .all()
+            )
+            if jid
+        }
+        q = db.query(JobDescription)
+        if processed_jids:
+            q = q.filter(
+                (JobDescription.created_by_user_id == current_user.id)
+                | (JobDescription.job_id.in_(processed_jids))
+            )
+        else:
+            q = q.filter(JobDescription.created_by_user_id == current_user.id)
+        rows = q.order_by(JobDescription.created_at.desc()).all()
         return [
             {
                 "job_id": r.job_id,
@@ -305,7 +442,10 @@ def list_saved_jobs() -> list[dict[str, Any]]:
 
 
 @app.post("/api/jobs/manual", status_code=201)
-def create_manual_job(payload: ManualJobRequest) -> dict[str, Any]:
+def create_manual_job(
+    payload: ManualJobRequest,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     job_id = payload.job_id.strip() if payload.job_id and payload.job_id.strip() else f"manual_{uuid.uuid4().hex[:8]}"
     raw_desc = payload.raw_description.strip()
     if not raw_desc:
@@ -321,6 +461,7 @@ def create_manual_job(payload: ManualJobRequest) -> dict[str, Any]:
             )
         row = JobDescription(
             job_id=job_id,
+            created_by_user_id=current_user.id,
             title=payload.title.strip(),
             company_name=payload.company_name.strip(),
             location=payload.location.strip(),
@@ -366,12 +507,28 @@ def _resolve_job_url(job_id: str, jd_row: Optional[JobDescription]) -> str:
 
 
 @app.get("/api/jobs/history")
-def list_job_history() -> list[dict[str, Any]]:
+def list_job_history(current_user: UserEntity = Depends(get_current_user)) -> list[dict[str, Any]]:
     with get_sql_session() as db:
-        jds = {r.job_id: r for r in db.query(JobDescription).all()}
-        summaries = {r.job_id: r for r in db.query(JobSummaryEntity).all()}
-        ats_rows = db.query(UserResumeATSEntity).all()
-        pdf_rows = db.query(GeneratedResumePDFEntity).all()
+        ats_rows = (
+            db.query(UserResumeATSEntity)
+            .filter(UserResumeATSEntity.owner_user_id == current_user.id)
+            .all()
+        )
+        pdf_rows = (
+            db.query(GeneratedResumePDFEntity)
+            .filter(GeneratedResumePDFEntity.owner_user_id == current_user.id)
+            .all()
+        )
+        app_rows = (
+            db.query(JobApplicationEntity)
+            .filter(JobApplicationEntity.owner_user_id == current_user.id)
+            .all()
+        )
+        owned_jds = (
+            db.query(JobDescription)
+            .filter(JobDescription.created_by_user_id == current_user.id)
+            .all()
+        )
 
         ats_by_jid: dict[str, list[UserResumeATSEntity]] = {}
         for a in ats_rows:
@@ -381,13 +538,35 @@ def list_job_history() -> list[dict[str, Any]]:
         for p in pdf_rows:
             pdfs_by_jid.setdefault(p.job_id, []).append(p)
 
-        all_ids = set(jds) | set(summaries) | set(ats_by_jid) | set(pdfs_by_jid)
+        apps_by_jid: dict[str, list[JobApplicationEntity]] = {}
+        for ap in app_rows:
+            apps_by_jid.setdefault(ap.job_id, []).append(ap)
+
+        all_ids = (
+            {r.job_id for r in owned_jds}
+            | set(ats_by_jid)
+            | set(pdfs_by_jid)
+            | set(apps_by_jid)
+        )
+        if not all_ids:
+            return []
+
+        jds = {
+            r.job_id: r
+            for r in db.query(JobDescription).filter(JobDescription.job_id.in_(all_ids)).all()
+        }
+        summaries = {
+            r.job_id: r
+            for r in db.query(JobSummaryEntity).filter(JobSummaryEntity.job_id.in_(all_ids)).all()
+        }
+
         history: list[dict[str, Any]] = []
         for jid in all_ids:
             jd = jds.get(jid)
             sum_row = summaries.get(jid)
             ats_list = ats_by_jid.get(jid, [])
             pdf_list = pdfs_by_jid.get(jid, [])
+            app_list = apps_by_jid.get(jid, [])
             timestamps = [
                 dt
                 for dt in [
@@ -395,11 +574,16 @@ def list_job_history() -> list[dict[str, Any]]:
                     sum_row.created_at if sum_row else None,
                     *(a.created_at for a in ats_list),
                     *(p.created_at for p in pdf_list),
+                    *(ap.updated_at for ap in app_list),
                 ]
                 if dt is not None
             ]
             latest_dt = max(timestamps).isoformat() if timestamps else ""
-            profiles = sorted({a.user_id for a in ats_list if a.user_id} | {p.user_id for p in pdf_list if p.user_id})
+            profiles = sorted(
+                {a.user_id for a in ats_list if a.user_id}
+                | {p.user_id for p in pdf_list if p.user_id}
+                | {ap.user_id for ap in app_list if ap.user_id}
+            )
             history.append(
                 {
                     "job_id": jid,
@@ -411,6 +595,9 @@ def list_job_history() -> list[dict[str, Any]]:
                     "has_summary": sum_row is not None,
                     "ats_count": len(ats_list),
                     "pdf_count": len(pdf_list),
+                    "applied": any(
+                        str(ap.status).upper() in {"APPLIED", "SUBMITTED"} for ap in app_list
+                    ),
                     "profiles": profiles,
                     "updated_at": latest_dt,
                 }
@@ -420,14 +607,97 @@ def list_job_history() -> list[dict[str, Any]]:
         return history
 
 
+@app.patch("/api/jobs/{job_id}/applied")
+def set_job_applied_status(
+    job_id: str,
+    payload: JobAppliedUpdateRequest,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Marks or unmarks a processed (ATS + PDF) job as applied by the current user."""
+    with get_sql_session() as db:
+        latest_ats = (
+            db.query(UserResumeATSEntity)
+            .filter(
+                UserResumeATSEntity.job_id == job_id,
+                UserResumeATSEntity.owner_user_id == current_user.id,
+            )
+            .order_by(UserResumeATSEntity.created_at.desc())
+            .first()
+        )
+        latest_pdf = (
+            db.query(GeneratedResumePDFEntity)
+            .filter(
+                GeneratedResumePDFEntity.job_id == job_id,
+                GeneratedResumePDFEntity.owner_user_id == current_user.id,
+            )
+            .order_by(GeneratedResumePDFEntity.created_at.desc())
+            .first()
+        )
+        if latest_ats is None or latest_pdf is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Applied status can only be updated for jobs with both ATS JSON and generated PDFs.",
+            )
+
+        now = datetime.now(timezone.utc)
+        existing_apps = (
+            db.query(JobApplicationEntity)
+            .filter(
+                JobApplicationEntity.job_id == job_id,
+                JobApplicationEntity.owner_user_id == current_user.id,
+            )
+            .order_by(JobApplicationEntity.updated_at.desc())
+            .all()
+        )
+
+        if payload.applied:
+            if existing_apps:
+                existing_apps[0].status = "APPLIED"
+                existing_apps[0].updated_at = now
+                if not existing_apps[0].confirmation_message:
+                    existing_apps[0].confirmation_message = "Marked as applied by user"
+            else:
+                jd = db.get(JobDescription, job_id)
+                db.add(
+                    JobApplicationEntity(
+                        job_id=job_id,
+                        user_id=latest_pdf.user_id or latest_ats.user_id or "",
+                        owner_user_id=current_user.id,
+                        ats_record_id=latest_ats.id,
+                        pdf_id=latest_pdf.id,
+                        job_url=_resolve_job_url(job_id, jd),
+                        status="APPLIED",
+                        confirmation_message="Marked as applied by user",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+        else:
+            for ap in existing_apps:
+                if str(ap.status).upper() in {"APPLIED", "SUBMITTED"}:
+                    ap.status = "NOT_APPLIED"
+                    ap.updated_at = now
+
+        db.commit()
+        return {
+            "job_id": job_id,
+            "applied": payload.applied,
+            "status": "APPLIED" if payload.applied else "NOT_APPLIED",
+        }
+
+
 @app.get("/api/jobs/history/report-pdf")
 async def download_history_report_pdf(
     user_id: Optional[str] = Query(default=None),
     inline: bool = Query(default=False),
+    current_user: UserEntity = Depends(get_current_user),
 ) -> FileResponse:
     """Generates and returns a Resident-Evil-styled PDF report of jobs with ATS + PDF records."""
     try:
-        report = await generate_history_report_pdf(user_id=user_id)
+        report = await generate_history_report_pdf(
+            user_id=user_id,
+            owner_user_id=current_user.id,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -445,25 +715,54 @@ async def download_history_report_pdf(
 
 
 @app.get("/api/jobs/{job_id}/details")
-def get_job_details(job_id: str) -> dict[str, Any]:
+def get_job_details(
+    job_id: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     with get_sql_session() as db:
         jd = db.get(JobDescription, job_id)
-        summary = _load_job_summary(db, job_id)
         ats_rows = (
             db.query(UserResumeATSEntity)
-            .filter(UserResumeATSEntity.job_id == job_id)
+            .filter(
+                UserResumeATSEntity.job_id == job_id,
+                UserResumeATSEntity.owner_user_id == current_user.id,
+            )
             .order_by(UserResumeATSEntity.created_at.desc())
             .all()
         )
         pdf_rows = (
             db.query(GeneratedResumePDFEntity)
-            .filter(GeneratedResumePDFEntity.job_id == job_id)
+            .filter(
+                GeneratedResumePDFEntity.job_id == job_id,
+                GeneratedResumePDFEntity.owner_user_id == current_user.id,
+            )
             .order_by(GeneratedResumePDFEntity.created_at.desc())
             .all()
         )
-
-        if jd is None and summary is None and not ats_rows and not pdf_rows:
+        has_app = (
+            db.query(JobApplicationEntity.id)
+            .filter(
+                JobApplicationEntity.job_id == job_id,
+                JobApplicationEntity.owner_user_id == current_user.id,
+            )
+            .first()
+            is not None
+        )
+        is_applied = (
+            db.query(JobApplicationEntity.id)
+            .filter(
+                JobApplicationEntity.job_id == job_id,
+                JobApplicationEntity.owner_user_id == current_user.id,
+                JobApplicationEntity.status.in_(["APPLIED", "SUBMITTED"]),
+            )
+            .first()
+            is not None
+        )
+        owns_jd = jd is not None and jd.created_by_user_id == current_user.id
+        if not ats_rows and not pdf_rows and not has_app and not owns_jd:
             raise HTTPException(status_code=404, detail=f"No records found for job_id '{job_id}'")
+
+        summary = _load_job_summary(db, job_id)
 
         job_url = _resolve_job_url(job_id, jd)
         job_payload = (
@@ -497,6 +796,7 @@ def get_job_details(job_id: str) -> dict[str, Any]:
         return {
             "job": job_payload,
             "job_summary": summary,
+            "applied": is_applied,
             "ats_records": [
                 {
                     "id": a.id,
@@ -525,11 +825,20 @@ def get_job_details(job_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/jobs/{job_id}/description")
-async def get_job_description(job_id: str, refresh: bool = Query(default=False)) -> dict[str, Any]:
+async def get_job_description(
+    job_id: str,
+    refresh: bool = Query(default=False),
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     if not refresh:
         with get_sql_session() as db:
             cached = db.get(JobDescription, job_id)
             if cached is not None and cached.raw_description:
+                if (
+                    not job_id.isdigit()
+                    and cached.created_by_user_id not in (None, current_user.id)
+                ):
+                    raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
                 return {
                     "job_id": cached.job_id,
                     "title": cached.title,
@@ -566,13 +875,109 @@ async def get_job_description(job_id: str, refresh: bool = Query(default=False))
 
 
 _jd_summarizer = LLM_Job_Summarizer()
+_resume_regenerator = ResumeGenerator()
+
+
+async def _regenerate_pdfs_for_ats_record(
+    record: UserResumeATSEntity,
+    job_url: str,
+) -> list[dict[str, Any]]:
+    out = await _resume_regenerator(
+        AtsWorkerState(
+            job_id=record.job_id,
+            user_id=record.user_id,
+            ats_record_id=record.id,
+            ats_json=record.ats_json,
+        )
+    )
+    if out.get("errors"):
+        raise HTTPException(
+            status_code=500,
+            detail=out["errors"][0].get("error", "PDF regeneration failed"),
+        )
+    return [
+        {
+            "id": p["id"],
+            "job_id": p["job_id"],
+            "user_id": p["user_id"],
+            "ats_record_id": p["ats_record_id"],
+            "template_name": p["template_name"],
+            "file_name": p["file_name"],
+            "pdf_path": p["pdf_path"],
+            "job_url": job_url,
+            "created_at": p["created_at"],
+        }
+        for p in (out.get("pdf_metadata") or [])
+    ]
+
+
+@app.put("/api/ats/{ats_record_id}")
+async def update_ats_record(
+    ats_record_id: str,
+    payload: AtsJsonUpdateRequest,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Updates an existing ATS JSON record and optionally regenerates its PDFs."""
+    try:
+        validated_ats = UserDataSchema.model_validate(payload.ats_json).model_dump()
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    with get_sql_session() as db:
+        record = db.get(UserResumeATSEntity, ats_record_id)
+        if record is None or record.owner_user_id != current_user.id:
+            raise HTTPException(status_code=404, detail=f"ATS record '{ats_record_id}' not found")
+        record.ats_json = validated_ats
+        db.commit()
+        db.refresh(record)
+        jd = db.get(JobDescription, record.job_id)
+        job_url = _resolve_job_url(record.job_id, jd)
+        db.expunge(record)
+
+    regenerated_pdfs: Optional[list[dict[str, Any]]] = None
+    if payload.regenerate_pdfs:
+        regenerated_pdfs = await _regenerate_pdfs_for_ats_record(record, job_url)
+
+    return {
+        "ats_record": {
+            "id": record.id,
+            "job_id": record.job_id,
+            "user_id": record.user_id,
+            "ats_json": record.ats_json,
+            "created_at": record.created_at.isoformat() if record.created_at else "",
+        },
+        "pdfs": regenerated_pdfs,
+    }
+
+
+@app.post("/api/ats/{ats_record_id}/regenerate-pdfs")
+async def regenerate_ats_pdfs(
+    ats_record_id: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Regenerates all resume PDF templates for an existing ATS JSON record."""
+    with get_sql_session() as db:
+        record = db.get(UserResumeATSEntity, ats_record_id)
+        if record is None or record.owner_user_id != current_user.id:
+            raise HTTPException(status_code=404, detail=f"ATS record '{ats_record_id}' not found")
+        jd = db.get(JobDescription, record.job_id)
+        job_url = _resolve_job_url(record.job_id, jd)
+        db.expunge(record)
+
+    pdfs = await _regenerate_pdfs_for_ats_record(record, job_url)
+    return {"ats_record_id": record.id, "job_id": record.job_id, "pdfs": pdfs}
 
 
 @app.post("/api/jobs/{job_id}/summarize")
-async def summarize_job(job_id: str) -> dict[str, Any]:
+async def summarize_job(
+    job_id: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     with get_sql_session() as db:
         jd = db.get(JobDescription, job_id)
         if jd is None or not jd.raw_description:
+            raise HTTPException(status_code=404, detail=f"Job description for '{job_id}' not found")
+        if not job_id.isdigit() and jd.created_by_user_id not in (None, current_user.id):
             raise HTTPException(status_code=404, detail=f"Job description for '{job_id}' not found")
         raw_desc = jd.raw_description
 
@@ -585,10 +990,13 @@ async def summarize_job(job_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/workflows/runs", status_code=202)
-async def start_workflow_run(payload: StartWorkflowRequest) -> dict[str, Any]:
+async def start_workflow_run(
+    payload: StartWorkflowRequest,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     with get_sql_session() as db:
         profile = db.get(UserDataEntity, payload.profile_name)
-        if profile is None:
+        if profile is None or profile.owner_user_id != current_user.id:
             raise HTTPException(status_code=404, detail=f"Profile '{payload.profile_name}' not found")
         user_data = json.loads(profile.user_data_json or "{}")
 
@@ -598,26 +1006,38 @@ async def start_workflow_run(payload: StartWorkflowRequest) -> dict[str, Any]:
         job_ids=payload.job_ids,
         auto_confirm_hitl=payload.auto_confirm_hitl,
         max_concurrency=payload.max_concurrency,
+        owner_user_id=current_user.id,
     )
 
 
 @app.get("/api/workflows/runs")
-def list_workflow_runs() -> list[dict[str, Any]]:
-    return run_manager.list_runs()
+def list_workflow_runs(current_user: UserEntity = Depends(get_current_user)) -> list[dict[str, Any]]:
+    return run_manager.list_runs(owner_user_id=current_user.id)
 
 
 @app.get("/api/workflows/runs/{run_id}")
-def get_workflow_run(run_id: str) -> dict[str, Any]:
+def get_workflow_run(
+    run_id: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     try:
-        return run_manager.serialize_run(run_id)
+        return run_manager.serialize_run(run_id, owner_user_id=current_user.id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/workflows/runs/{run_id}/resume")
-async def resume_workflow_run(run_id: str, payload: ResumeWorkflowRequest) -> dict[str, Any]:
+async def resume_workflow_run(
+    run_id: str,
+    payload: ResumeWorkflowRequest,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, Any]:
     try:
-        return run_manager.resume_run(run_id, payload.selected_job_ids)
+        return run_manager.resume_run(
+            run_id,
+            payload.selected_job_ids,
+            owner_user_id=current_user.id,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -628,9 +1048,12 @@ async def resume_workflow_run(run_id: str, payload: ResumeWorkflowRequest) -> di
 def list_generated_pdfs(
     job_id: Optional[str] = Query(default=None),
     user_id: Optional[str] = Query(default=None),
+    current_user: UserEntity = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
     with get_sql_session() as db:
-        q = db.query(GeneratedResumePDFEntity)
+        q = db.query(GeneratedResumePDFEntity).filter(
+            GeneratedResumePDFEntity.owner_user_id == current_user.id
+        )
         if job_id:
             q = q.filter(GeneratedResumePDFEntity.job_id == job_id)
         if user_id:
@@ -662,10 +1085,14 @@ def list_generated_pdfs(
 
 
 @app.get("/api/pdfs/{pdf_id}/download")
-def download_pdf(pdf_id: str, inline: bool = Query(default=False)) -> FileResponse:
+def download_pdf(
+    pdf_id: str,
+    inline: bool = Query(default=False),
+    current_user: UserEntity = Depends(get_current_user),
+) -> FileResponse:
     with get_sql_session() as db:
         record = db.get(GeneratedResumePDFEntity, pdf_id)
-        if record is None:
+        if record is None or record.owner_user_id != current_user.id:
             raise HTTPException(status_code=404, detail="PDF metadata record not found")
         pdf_path = Path(record.pdf_path).resolve()
         file_name = record.file_name or pdf_path.name
@@ -686,14 +1113,25 @@ def download_pdf(pdf_id: str, inline: bool = Query(default=False)) -> FileRespon
 
 
 @app.get("/api/credentials")
-def api_list_credentials(user_id: Optional[str] = Query(default=None)) -> list[dict[str, str]]:
+def api_list_credentials(
+    user_id: Optional[str] = Query(default=None),
+    current_user: UserEntity = Depends(get_current_user),
+) -> list[dict[str, str]]:
     """Lists stored portal credentials without returning passwords."""
-    return list_portal_credentials(user_id=user_id)
+    return list_portal_credentials(user_id=user_id, owner_user_id=current_user.id)
 
 
 @app.post("/api/credentials")
-def api_upsert_credential(payload: CredentialUpsertRequest) -> dict[str, str]:
+def api_upsert_credential(
+    payload: CredentialUpsertRequest,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, str]:
     """Creates or updates a portal credential for automated job applications."""
+    if payload.user_id.strip() and payload.user_id.strip() != "default":
+        with get_sql_session() as db:
+            profile = db.get(UserDataEntity, payload.user_id.strip())
+            if profile is None or profile.owner_user_id != current_user.id:
+                raise HTTPException(status_code=404, detail=f"Profile '{payload.user_id}' not found")
     try:
         return upsert_portal_credential(
             user_id=payload.user_id,
@@ -701,15 +1139,19 @@ def api_upsert_credential(payload: CredentialUpsertRequest) -> dict[str, str]:
             username=payload.username,
             password=payload.password,
             notes=payload.notes,
+            owner_user_id=current_user.id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.delete("/api/credentials/{cred_id}")
-def api_delete_credential(cred_id: str) -> dict[str, bool]:
+def api_delete_credential(
+    cred_id: str,
+    current_user: UserEntity = Depends(get_current_user),
+) -> dict[str, bool]:
     """Deletes a stored portal credential by ID."""
-    if not delete_portal_credential(cred_id):
+    if not delete_portal_credential(cred_id, owner_user_id=current_user.id):
         raise HTTPException(status_code=404, detail="Credential not found")
     return {"deleted": True}
 
@@ -718,10 +1160,13 @@ def api_delete_credential(cred_id: str) -> dict[str, bool]:
 def list_job_applications(
     user_id: Optional[str] = Query(default=None),
     job_id: Optional[str] = Query(default=None),
+    current_user: UserEntity = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
     """Lists recorded job application audit logs."""
     with get_sql_session() as db:
-        q = db.query(JobApplicationEntity)
+        q = db.query(JobApplicationEntity).filter(
+            JobApplicationEntity.owner_user_id == current_user.id
+        )
         if user_id:
             q = q.filter(JobApplicationEntity.user_id == user_id)
         if job_id:

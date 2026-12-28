@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
-import { Cpu, FileSpreadsheet, Search, Settings, UserCog, Volume2, VolumeX } from "lucide-react";
-import { api } from "./api/client";
+import { Cpu, FileSpreadsheet, Loader2, LogOut, Search, Settings, UserCog, Volume2, VolumeX } from "lucide-react";
+import { api, setUnauthorizedHandler } from "./api/client";
+import { AuthGate } from "./components/AuthGate";
 import { FloatingQueueDrawer } from "./components/FloatingQueueDrawer";
 import { ProcessJobsPage } from "./components/ProcessJobsPage";
 import { SearchJobsPage } from "./components/SearchJobsPage";
 import { UserDataManager } from "./components/UserDataManager";
-import type { JobCard, NavTab, UserProfileRecord } from "./types";
+import type { AuthUser, JobCard, NavTab, UserProfileRecord } from "./types";
 import {
   loadSavedSoundEnabled,
   loadSavedTheme,
@@ -15,6 +16,8 @@ import {
 } from "./utils/preferences";
 
 export function App() {
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
   const [activeTab, setActiveTab] = useState<NavTab>("search");
   const [profiles, setProfiles] = useState<UserProfileRecord[]>([]);
   const [selectedProfileName, setSelectedProfileName] = useState("");
@@ -30,22 +33,73 @@ export function App() {
     saveSoundPreference(soundEnabled);
   }, [soundEnabled]);
 
+  function clearUserState() {
+    setAuthUser(null);
+    setProfiles([]);
+    setSelectedProfileName("");
+    setQueuedJobs([]);
+  }
+
   async function refreshProfiles() {
     try {
       const list = await api.listUserProfiles();
       setProfiles(list);
       if (list.length > 0 && !list.some((p) => p.profile_name === selectedProfileName)) {
         setSelectedProfileName(list[0].profile_name);
+      } else if (list.length === 0) {
+        setSelectedProfileName("");
       }
     } catch {
-      // Backend might be offline initially
+      // Backend might be offline or session expired
     }
   }
 
   useEffect(() => {
-    void refreshProfiles();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setUnauthorizedHandler(() => {
+      clearUserState();
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function initAuth() {
+      try {
+        const res = await api.getMe();
+        if (!cancelled) {
+          setAuthUser(res.user);
+        }
+      } catch {
+        if (!cancelled) {
+          setAuthUser(null);
+        }
+      } finally {
+        if (!cancelled) {
+          setCheckingAuth(false);
+        }
+      }
+    }
+    void initAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authUser) {
+      void refreshProfiles();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authUser?.id]);
+
+  async function handleLogout() {
+    try {
+      await api.logout();
+    } catch {
+      // Ignore logout errors and clear local state anyway
+    }
+    clearUserState();
+  }
 
   function toggleQueueJob(job: JobCard) {
     setQueuedJobs((prev) =>
@@ -67,6 +121,29 @@ export function App() {
 
   function removeJobId(jobId: string) {
     setQueuedJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+  }
+
+  if (checkingAuth) {
+    return (
+      <div className="auth-screen" data-theme={theme}>
+        <div className="card auth-loading">
+          <Loader2 size={20} className="spin" />
+          <span>Checking session...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthGate
+        theme={theme}
+        onAuthenticated={(user) => {
+          setAuthUser(user);
+          setActiveTab("search");
+        }}
+      />
+    );
   }
 
   return (
@@ -157,6 +234,22 @@ export function App() {
               onClick={() => setSoundEnabled((prev) => !prev)}
             >
               <span className="switch-thumb" />
+            </button>
+          </div>
+
+          <div className="sidebar-user">
+            <div className="sidebar-user-meta">
+              <div className="sidebar-user-name">{authUser.display_name || authUser.email}</div>
+              <div className="sidebar-user-email">{authUser.email}</div>
+            </div>
+            <button
+              type="button"
+              className="sidebar-logout-btn"
+              onClick={handleLogout}
+              title="Sign out"
+            >
+              <LogOut size={14} />
+              <span>Sign out</span>
             </button>
           </div>
         </div>

@@ -44,6 +44,7 @@ def upsert_portal_credential(
     username: str,
     password: str,
     notes: str = "",
+    owner_user_id: Optional[str] = None,
 ) -> dict[str, str]:
     clean_domain = normalize_domain(domain)
     if not clean_domain:
@@ -51,17 +52,23 @@ def upsert_portal_credential(
     clean_user = user_id.strip() or "default"
 
     with get_sql_session() as db:
-        row = (
-            db.query(PortalCredentialEntity)
-            .filter(
-                PortalCredentialEntity.user_id == clean_user,
-                PortalCredentialEntity.domain == clean_domain,
-            )
-            .first()
+        resolved_owner = owner_user_id
+        if resolved_owner is None:
+            from service.auth_service import resolve_profile_owner_id
+
+            resolved_owner = resolve_profile_owner_id(db, clean_user)
+
+        q = db.query(PortalCredentialEntity).filter(
+            PortalCredentialEntity.user_id == clean_user,
+            PortalCredentialEntity.domain == clean_domain,
         )
+        if resolved_owner is not None:
+            q = q.filter(PortalCredentialEntity.owner_user_id == resolved_owner)
+        row = q.first()
         if row is None:
             row = PortalCredentialEntity(
                 user_id=clean_user,
+                owner_user_id=resolved_owner,
                 domain=clean_domain,
                 username=username.strip(),
                 password=password,
@@ -74,6 +81,8 @@ def upsert_portal_credential(
             if password:
                 row.password = password
             row.notes = notes.strip()
+            if row.owner_user_id is None and resolved_owner is not None:
+                row.owner_user_id = resolved_owner
             row.updated_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(row)
@@ -87,9 +96,14 @@ def upsert_portal_credential(
         }
 
 
-def list_portal_credentials(user_id: Optional[str] = None) -> list[dict[str, str]]:
+def list_portal_credentials(
+    user_id: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
+) -> list[dict[str, str]]:
     with get_sql_session() as db:
         query = db.query(PortalCredentialEntity)
+        if owner_user_id is not None:
+            query = query.filter(PortalCredentialEntity.owner_user_id == owner_user_id)
         if user_id:
             query = query.filter(PortalCredentialEntity.user_id == user_id.strip())
         rows = query.order_by(PortalCredentialEntity.domain.asc()).all()
@@ -107,10 +121,12 @@ def list_portal_credentials(user_id: Optional[str] = None) -> list[dict[str, str
         ]
 
 
-def delete_portal_credential(cred_id: str) -> bool:
+def delete_portal_credential(cred_id: str, owner_user_id: Optional[str] = None) -> bool:
     with get_sql_session() as db:
         row = db.get(PortalCredentialEntity, cred_id)
         if row is None:
+            return False
+        if owner_user_id is not None and row.owner_user_id != owner_user_id:
             return False
         db.delete(row)
         db.commit()

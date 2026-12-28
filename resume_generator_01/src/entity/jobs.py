@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import JSON, DateTime, String, Text, Integer
 from sqlalchemy.orm import Mapped, mapped_column
@@ -12,6 +12,9 @@ class JobDescription(Base):
     __tablename__ = "job_descriptions"
 
     job_id: Mapped[str] = mapped_column(String(64), primary_key=True, unique=True)
+    created_by_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
     title: Mapped[str] = mapped_column(String(512), default="")
     company_name: Mapped[str] = mapped_column(String(256), default="")
     location: Mapped[str] = mapped_column(String(256), default="")
@@ -46,6 +49,9 @@ class UserResumeATSEntity(Base):
     )
     job_id: Mapped[str] = mapped_column(String(64))
     user_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
     ats_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     ref_user_data: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(
@@ -76,6 +82,9 @@ class GeneratedResumePDFEntity(Base):
     )
     job_id: Mapped[str] = mapped_column(String(64))
     user_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
     ats_record_id: Mapped[str] = mapped_column(String(64))
     template_name: Mapped[str] = mapped_column(String(128))
     file_name: Mapped[str] = mapped_column(String(256))
@@ -96,6 +105,9 @@ class PortalCredentialEntity(Base):
         default=lambda: str(uu.uuid4()),
     )
     user_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
     domain: Mapped[str] = mapped_column(String(256))
     username: Mapped[str] = mapped_column(String(256), default="")
     password: Mapped[str] = mapped_column(String(512), default="")
@@ -118,6 +130,9 @@ class JobApplicationEntity(Base):
     )
     job_id: Mapped[str] = mapped_column(String(64))
     user_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, default=None
+    )
     ats_record_id: Mapped[str] = mapped_column(String(64), default="")
     pdf_id: Mapped[str] = mapped_column(String(64), default="")
     job_url: Mapped[str] = mapped_column(String(1024), default="")

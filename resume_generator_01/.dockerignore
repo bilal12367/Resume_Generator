@@ -1,0 +1,16 @@
+.git
+.venv
+.vscode
+.env
+.env.*
+backups
+scripts/backup
+frontend/node_modules
+frontend/dist
+src/db
+src/output
+src/screenshots
+**/__pycache__
+*.pyc
+/*.png
+/*.html

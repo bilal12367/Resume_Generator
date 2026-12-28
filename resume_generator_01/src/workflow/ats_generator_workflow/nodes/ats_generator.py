@@ -12,6 +12,7 @@ from config.langfuse_config import get_langfuse_client
 from config.observability import log_langfuse_event
 from entity.jobs import JobDescription, UserResumeATSEntity
 from schema.ats_resume_schema import UserDataSchema
+from service.auth_service import resolve_profile_owner_id
 from workflow.ats_generator_workflow.nodes.decorators import handle_errors
 from workflow.ats_generator_workflow.state import AtsWorkerState
 
@@ -132,10 +133,12 @@ class Ats_Generator:
             raise ValueError("Ats Not Generated")
 
         with get_sql_session() as db:
+            owner_user_id = resolve_profile_owner_id(db, user_id)
             merged = db.merge(
                 UserResumeATSEntity(
                     job_id=job_id,
                     user_id=user_id,
+                    owner_user_id=owner_user_id,
                     ats_json=user_resume_ats,
                     ref_user_data=user_data,
                 )
